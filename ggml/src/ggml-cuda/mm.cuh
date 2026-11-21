@@ -14,6 +14,10 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // up to MMVF_MAX_EXTRA more matrices on the same src1, their rows follow those of src0 in one launch (mmvf)
+    int n_extra = 0;
+    const ggml_tensor * x_extra[3] = {};
+    ggml_tensor * dst_extra[3] = {};
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -29,6 +33,10 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    int n_extra = 0;
+    const void * x_extra[3] = {};
+    void * dst_extra[3] = {};
+    int row_start[4] = {};  // first row of each matrix in the grid, row_start[0] = 0
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
