@@ -4535,9 +4535,11 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
     // the F16 masks cast to F32 once, at the start of the graph rather than inside the first layer of each kind
+    // only a prompt batch with flash attention reads them (ggml_rel_bias)
+    const bool use_rel_table = cparams.flash_attn && ubatch.n_tokens > 1;
     for (bool swa : { false, true }) {
         ggml_tensor * mask = swa ? inp->get_attn()->self_attn_mask_swa.raw : inp->get_attn()->self_attn_mask.raw;
-        if (mask && mask->type != GGML_TYPE_F32) {
+        if (use_rel_table && mask && mask->type != GGML_TYPE_F32) {
             ggml_tensor *& f32 = swa ? inp->self_kq_mask_swa_f32 : inp->self_kq_mask_f32;
             f32 = ggml_cast(ctx0, mask, GGML_TYPE_F32);
             ggml_build_forward_expand(gf, f32);
@@ -4557,7 +4559,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * rel_table) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4566,6 +4569,26 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    if (rel_table) {
+        // gather, add the mask and cast in one op: only the F16 mask is n_kv x n_tokens x n_head, which is
+        // what lets a long context take large ubatches
+        GGML_ASSERT(cparams.flash_attn && bias == nullptr);
+
+        ggml_tensor * kq_mask = attn_mask.raw;
+        if (kq_mask->type != GGML_TYPE_F32) {
+            ggml_tensor *& kq_mask_f32 = is_swa ? inp->self_kq_mask_swa_f32 : inp->self_kq_mask_f32;
+            if (!kq_mask_f32) {
+                kq_mask_f32 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+            }
+            kq_mask = kq_mask_f32;
+        }
+        kq_mask = ggml_rel_bias(ctx0, rel_table, bias_idxs, kq_mask);
+        cb(kq_mask, "kq_mask_rel_pos", il);
+
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr,
+                sinks, nullptr, kq_scale, il);
+    }
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);

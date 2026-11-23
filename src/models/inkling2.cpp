@@ -460,6 +460,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // before the KV stores, so the attention stays with its KV cache under partial offload
         ggml_build_forward_expand(gf, bias);
 
+        // a prompt batch with flash attention: the table [n_head, n_extent + 1, n_tokens] goes to build_attn,
+        // which gathers it straight into the F16 mask in one op
+        ggml_tensor * rel_table = nullptr;
+        if (n_tokens > 1 && cparams.flash_attn) {
+            rel_table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+            bias = nullptr;
+        }
+
         auto & zero = zero_sinks[n_head];
         if (!zero) {
             zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
@@ -468,7 +476,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, bias, sinks, hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il);
+                Qcur, Kcur, Vcur, bias, sinks, hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il, rel_table);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
