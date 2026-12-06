@@ -2948,6 +2948,100 @@ static int ggml_cuda_mul_mat_vec_f_group(const ggml_cgraph * cgraph, int i) {
     return n;
 }
 
+
+// GGML_CUDA_FUSE_HC_MIX=0 turns off the fused Qwen4 hyper-connection mix (A/B testing)
+static bool hc_mix_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_MIX"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// qwen4exp build_hc_mix with the combined down+inject matmul, nodes i..i+10:
+//   RMS_NORM MUL RESHAPE RESHAPE MUL_MAT SCALE VIEW UNARY(SILU) MUL_MAT RESHAPE DSV4_HC_PRE
+// Outputs that must still be written: the SCALE (its inject rows feed the combine later) and DSV4_HC_PRE; the MUL
+// (normalized streams) is written too, hc_pre reads it.
+static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+        GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+    constexpr int n = 11;
+    if (i + n > cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return false;
+        }
+    }
+    const ggml_tensor * rms  = cgraph->nodes[i + 0];
+    const ggml_tensor * mul  = cgraph->nodes[i + 1];
+    const ggml_tensor * r2   = cgraph->nodes[i + 2];
+    const ggml_tensor * r3   = cgraph->nodes[i + 3];
+    const ggml_tensor * down = cgraph->nodes[i + 4];
+    const ggml_tensor * sc   = cgraph->nodes[i + 5];
+    const ggml_tensor * vw   = cgraph->nodes[i + 6];
+    const ggml_tensor * silu = cgraph->nodes[i + 7];
+    const ggml_tensor * up   = cgraph->nodes[i + 8];
+    const ggml_tensor * r9   = cgraph->nodes[i + 9];
+    const ggml_tensor * pre  = cgraph->nodes[i + 10];
+
+    if (mul->src[0] != rms || r2->src[0] != mul || r3->src[0] != r2 || down->src[1] != r2 || sc->src[0] != down ||
+        vw->src[0] != sc || silu->src[0] != vw || up->src[1] != silu || r9->src[0] != up ||
+        pre->src[0] != r3 || pre->src[1] != r9) {
+        return false;
+    }
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || ggml_get_op_params_i32(pre, 1) != 1 ||
+        ggml_get_op_params_f32(sc, 1) != 0.0f) {
+        return false;
+    }
+
+    const ggml_tensor * x  = rms->src[0];
+    const ggml_tensor * wn = mul->src[1];
+    const ggml_tensor * wd = down->src[0];
+    const ggml_tensor * wu = up->src[0];
+    const int64_t E = x->ne[0];
+    const int64_t T = x->ne[2];
+    const int64_t K = E*HC_MIX_NHC;
+
+    if (x->type != GGML_TYPE_F32 || wn->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        pre->type != GGML_TYPE_F32 || wd->type != GGML_TYPE_Q8_0 || wu->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (x->ne[1] != HC_MIX_NHC || x->ne[3] != 1 || T < 1 || T > HC_MIX_MAX_T || (E != 2048 && E != 2560) ||
+        x->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (wn->ne[0] != E || (wn->ne[1] != 1 && wn->ne[1] != HC_MIX_NHC) || wn->ne[2] != 1 || wn->ne[3] != 1 ||
+        wn->nb[0] != sizeof(float) || !ggml_is_contiguous(mul) || mul->ne[2] != T) {
+        return false;
+    }
+    const int64_t n_lo = vw->ne[0];
+    if (wd->ne[0] != K || wd->ne[1] < n_lo || down->ne[1] != T || vw->view_offs != 0 || vw->ne[1] != T ||
+        vw->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float) || n_lo % QK8_0 != 0 || n_lo > HC_MIX_MAX_LO ||
+        wu->ne[0] != n_lo || wu->ne[1] != K || up->ne[1] != T || pre->ne[0] != E || pre->ne[1] != T ||
+        pre->nb[0] != sizeof(float) || wd->nb[0] != sizeof(block_q8_0) || wu->nb[0] != sizeof(block_q8_0)) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, (const int[]) { i + 5, i + 10 }, 2)) {
+        return false;
+    }
+
+    // the kernels write mul, sc and pre while reading x, the weights and each other
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    const ggml_tensor * written[] = { mul, sc, pre };
+    const ggml_tensor * read[]    = { x, wn, wd, wu };
+    for (const ggml_tensor * w : written) {
+        for (const ggml_tensor * r : read) {
+            if (overlap(w, r)) {
+                return false;
+            }
+        }
+    }
+    return !overlap(mul, sc) && !overlap(mul, pre) && !overlap(sc, pre);
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -2957,6 +3051,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_op_ctrl_batch(*cuda_ctx, cgraph, i, last);
             return last - i;
         }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && hc_mix_fusion_enabled() &&
+            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 && ggml_cuda_match_qwen4_hc_mix(cgraph, i)) {
+        ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 4], cgraph->nodes[i + 5],
+                cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 10]);
+        return 10;
     }
 
     if (node->op == GGML_OP_RMS_NORM) {

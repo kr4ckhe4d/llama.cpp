@@ -6,6 +6,14 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // gate_scale_in/gate_scale_out: the SCALE nodes of a fused [SCALE ->] SIGMOID -> SCALE chain feeding src[2]
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
+
+// Qwen4 hyper-connection mix (11 nodes, see dsv4-hc.cu) as two kernels: q8_0 down/up weights, 1..HC_MIX_MAX_T tokens
+static constexpr int HC_MIX_MAX_T  = 3;
+static constexpr int HC_MIX_MAX_LO = 512;
+static constexpr int HC_MIX_NHC    = 4;   // streams (DSV4_HC)
+static constexpr int HC_MIX_EPB    = 16;  // embedding columns per block of the up kernel (8 warps x 2)
+void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
+        const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);

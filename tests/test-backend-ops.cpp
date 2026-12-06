@@ -5585,6 +5585,55 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// qwen4exp build_hc_mix with the combined hc_*_down_inject matmul, then the combine (CUDA fuses both)
+struct test_qwen4_hc_mix : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_embd;
+    const int64_t   n_lo;
+    const int64_t   n_tokens;
+
+    test_qwen4_hc_mix(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1)
+        : wtype(wtype), n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(wtype, n_embd, n_lo, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;  // f32 activations in the fused path, q8 in the reference: 3e-7 .. 1e-4 seen
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * w_di   = ggml_new_tensor_2d(ctx, wtype, hc*n_embd, n_lo + hc);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, wtype, n_lo, hc*n_embd);
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, hc*n_embd, n_tokens);
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn), 1.0f/hc);
+        ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+        ggml_tensor * mixed  = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+
+        ggml_tensor * post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+        ggml_tensor * out  = ggml_dsv4_hc_post(ctx, mixed, x, post, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -13813,6 +13862,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
 
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, 1));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, 2));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, 3));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, 4));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 1));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 2));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 3));
+    test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 4));
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
@@ -17738,6 +17795,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens));       // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens, true)); // synthetic, no gated model uses this width
         test_cases.emplace_back(new test_dsv4_hc_pre(2560, 4, n_tokens, true)); // Qwen4-Exp (Qwen3.8-Flash-Next)
+    }
+    for (int n_tokens : {1, 3}) {
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, n_tokens)); // Qwen4-35B-A3B mix + combine
     }
 
     // DSV4_HC_POST: n_tokens 1 is decode, 128 and 512 are prompt batches
