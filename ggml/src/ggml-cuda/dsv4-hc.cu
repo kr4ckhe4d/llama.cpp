@@ -836,3 +836,72 @@ void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tenso
         default: GGML_ABORT("qwen4 hc mix: unsupported token count");
     }
 }
+
+// ---- Qwen4 shared-expert gate + sum with the routed experts ----
+// One block per token. The dot product repeats mul_mat_vec_f's arithmetic for a [n_embd, 1] f32 weight exactly (256
+// threads, float2 steps, acc += w*x, the same two-level warp reduction), the sigmoid is unary.cu's, and the multiply
+// and add are rounded separately as the bin_bcast kernels round them, so the result is bit-identical.
+static constexpr int SHEXP_GATE_THREADS = 256;
+
+static __global__ void __launch_bounds__(SHEXP_GATE_THREADS) qwen4_shexp_gate_add(
+        const float2 * __restrict__ w2, const float * __restrict__ x, const int64_t sx1, const int ncols2,
+        const float * shexp, const int64_t ssh1, const float * moe, const int64_t smoe1,
+        float * dst, const int64_t sd1, const int n) {
+    __shared__ float buf_iw[32];
+    __shared__ float gate;
+
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (tid < 32) {
+        buf_iw[tid] = 0.0f;
+    }
+    ggml_cuda_pdl_sync();
+    __syncthreads();
+
+    const float2 * x2 = (const float2 *) (x + t*sx1);
+    float sumf = 0.0f;
+    for (int col2 = tid; col2 < ncols2; col2 += SHEXP_GATE_THREADS) {
+        const float2 tmpx = w2[col2];
+        const float2 tmpy = x2[col2];
+        ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+        ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+    }
+    ggml_cuda_pdl_lc();
+    sumf = warp_reduce_sum<32, true>(sumf);
+    if (tid % 32 == 0) {
+        buf_iw[tid/32] = sumf;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        sumf = buf_iw[tid];
+        sumf = warp_reduce_sum<32, true>(sumf);
+        if (tid == 0) {
+            gate = 1.0f / (1.0f + expf(-sumf));
+        }
+    }
+    __syncthreads();
+    const float g = gate;
+
+    for (int i = tid; i < n; i += SHEXP_GATE_THREADS) {
+#pragma clang fp contract(off)
+        const float gated = shexp[i + t*ssh1] * g;
+        dst[i + t*sd1] = moe[i + t*smoe1] + gated;
+    }
+}
+
+void ggml_cuda_op_qwen4_shexp_gate_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * shexp,
+        const ggml_tensor * moe, ggml_tensor * dst) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    const int n = (int) w->ne[0];
+    const int T = (int) x->ne[1];
+    GGML_ASSERT(n % 2 == 0 && T >= 1 && T <= SHEXP_GATE_MAX_T);
+
+    const dim3 block_dims(SHEXP_GATE_THREADS, 1, 1);
+    const dim3 grid(T, 1, 1);
+    ggml_cuda_kernel_launch(qwen4_shexp_gate_add, ggml_cuda_kernel_launch_params(grid, block_dims, 0, ctx.stream()),
+            (const float2 *) w->data, (const float *) x->data, (int64_t) (x->nb[1]/sizeof(float)), n/2,
+            (const float *) shexp->data, (int64_t) (shexp->nb[1]/sizeof(float)),
+            (const float *) moe->data, (int64_t) (moe->nb[1]/sizeof(float)),
+            (float *) dst->data, (int64_t) (dst->nb[1]/sizeof(float)), n);
+}

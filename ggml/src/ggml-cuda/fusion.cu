@@ -3047,6 +3047,86 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     return !overlap(mul, sc) && !overlap(mul, pre) && !overlap(sc, pre);
 }
 
+// GGML_CUDA_FUSE_SHEXP_GATE=0 turns off the fused Qwen4 shared-expert gate (A/B testing)
+static bool shexp_gate_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_SHEXP_GATE"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// the block size launch_mul_mat_vec_f picks for a row of ncols on a 32-wide warp, max 256
+static int ggml_cuda_mmvf_block_size(int64_t ncols) {
+    int64_t best = 32, niter_best = (ncols + 63) / 64;
+    for (int64_t bs = 64; bs <= 256; bs += 32) {
+        const int64_t niter = (ncols + 2*bs - 1) / (2*bs);
+        if (niter < niter_best) {
+            niter_best = niter;
+            best       = bs;
+        }
+    }
+    return (int) best;
+}
+
+static bool ggml_cuda_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+    const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+// qwen4exp shared expert, nodes i..i+3: MUL_MAT(w_gate f32 [n_embd, 1], x) -> UNARY(SIGMOID) -> MUL(shexp, gate)
+// -> ADD(moe, gated). Only the ADD is read later.
+static bool ggml_cuda_match_qwen4_shexp_gate(const ggml_cgraph * cgraph, int i, const ggml_tensor *& shexp, const ggml_tensor *& moe) {
+    static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    if (i + 4 > cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return false;
+        }
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i + 0];
+    const ggml_tensor * sig = cgraph->nodes[i + 1];
+    const ggml_tensor * mul = cgraph->nodes[i + 2];
+    const ggml_tensor * add = cgraph->nodes[i + 3];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * x   = mm->src[1];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) || w->ne[0] % 2 != 0 ||
+            x->ne[0] != w->ne[0] || x->ne[1] < 1 || x->ne[1] > SHEXP_GATE_MAX_T || x->ne[2] != 1 || x->ne[3] != 1 ||
+            x->nb[0] != sizeof(float) || x->nb[1] % (2*sizeof(float)) != 0 ||
+            ggml_cuda_mmvf_block_size(w->ne[0]) != 256) {
+        return false;
+    }
+    const int64_t n = w->ne[0], T = x->ne[1];
+    shexp = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    moe   = add->src[0] == mul ? add->src[1] : add->src[0];
+    if ((mul->src[0] != sig && mul->src[1] != sig) || (add->src[0] != mul && add->src[1] != mul)) {
+        return false;
+    }
+    // the unfused MUL is shexp*gate and the ADD moe+gated; both orders round the same
+    auto is_rows = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == n && t->ne[1] == T && t->ne[2] == 1 && t->ne[3] == 1 &&
+            t->nb[0] == sizeof(float);
+    };
+    if (!is_rows(shexp) || !is_rows(moe) || !is_rows(add) || mm->ne[0] != 1 || mm->ne[1] != T) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, (const int[]) { i + 3 }, 1)) {
+        return false;
+    }
+    // element-wise inputs may be written in place (same address and strides); the dot product's input may not be touched
+    auto inplace_ok = [&](const ggml_tensor * src) {
+        return !ggml_cuda_ranges_overlap(add, src) || (add->data == src->data && add->nb[1] == src->nb[1]);
+    };
+    if (ggml_cuda_ranges_overlap(add, x) || ggml_cuda_ranges_overlap(add, w) || !inplace_ok(shexp) || !inplace_ok(moe)) {
+        return false;
+    }
+    return true;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -3063,6 +3143,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 4], cgraph->nodes[i + 5],
                 cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 10]);
         return 10;
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && shexp_gate_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+        const ggml_tensor * shexp = nullptr;
+        const ggml_tensor * moe   = nullptr;
+        if (ggml_cuda_match_qwen4_shexp_gate(cgraph, i, shexp, moe)) {
+            ggml_cuda_op_qwen4_shexp_gate_add(*cuda_ctx, node, shexp, moe, cgraph->nodes[i + 3]);
+            return 3;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM) {

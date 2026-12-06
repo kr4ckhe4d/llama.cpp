@@ -14,6 +14,13 @@ static constexpr int HC_MIX_NHC    = 4;   // streams (DSV4_HC)
 static constexpr int HC_MIX_EPB    = 16;  // embedding columns per block of the up kernel (8 warps x 2)
 void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre);
+
+// Qwen4 shared-expert gate and the sum with the routed experts, 4 nodes as one kernel (see dsv4-hc.cu):
+//   g = sigmoid(MUL_MAT(w [n_embd, 1] f32, x [n_embd, T])); out = moe + shexp*g
+// Bit-identical to the separate kernels (mul_mat_vec_f with 256 threads, unary sigmoid, mul, add).
+static constexpr int SHEXP_GATE_MAX_T = 8;
+void ggml_cuda_op_qwen4_shexp_gate_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * shexp,
+        const ggml_tensor * moe, ggml_tensor * dst);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);

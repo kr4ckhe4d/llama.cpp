@@ -5586,6 +5586,37 @@ struct test_dsv4_hc_weights : public test_case {
 };
 
 // qwen4exp build_hc_mix with the combined hc_*_down_inject matmul, then the combine (CUDA fuses both)
+// Qwen4 shared-expert gate and the sum with the routed experts: out = moe + shexp*sigmoid(w . x), w a [n_embd] f32 vector
+struct test_qwen4_shexp_gate : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    test_qwen4_shexp_gate(int64_t n_embd = 2048, int64_t n_tokens = 1) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_SHEXP_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * moe   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+        ggml_tensor * out = ggml_add(ctx, moe, ggml_mul(ctx, shexp, g));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_qwen4_hc_mix : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -13870,6 +13901,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 2));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 3));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 4));
+    for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
+        test_cases.emplace_back(new test_qwen4_shexp_gate(2048, n_tokens));
+    }
+    test_cases.emplace_back(new test_qwen4_shexp_gate(2560, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
