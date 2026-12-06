@@ -14289,6 +14289,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 2));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 3));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 4));
+    // Qwen4 QSA attention: 2 KV heads, 8 query heads each, head size 256, 2,051 kept positions (sparse path from 8K)
+    for (int64_t kv : { 8192, 16384, 40960 }) {
+        for (int64_t nb : { 1, 2, 3, 4, 6 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
+    // prefill ubatches over a long cache (the 8-query sparse tile, union of the group's positions)
+    for (int64_t kv : { 40960, 65536 }) {
+        for (int64_t nb : { 77, 512, 1024 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
+
     for (int64_t t : { 1, 2, 3, 4 }) {   // 4: not fused
         test_cases.emplace_back(new test_qwen4_hc_post_mix(2048, 256, t));
         test_cases.emplace_back(new test_qwen4_hc_post_mix(2560, 128, t));
