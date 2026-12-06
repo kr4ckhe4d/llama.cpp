@@ -565,7 +565,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
-        return 1;
+        // 2..8 columns (MTP / draft verify): one warp per row left small matrices (e.g. 260-row hyper-connection
+        // down) with too few waves in flight; use the generic counts.
+        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
         // RDNA3 (W7900): stricter whitelist than RDNA4.
@@ -676,8 +678,11 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     // RDNA4, one token, small K (e.g. Qwen4 hyper-connection up K=256, expert down K=512): one row per warp instead of
     // the whole 8-warp block on one row, where most lanes would idle. Chosen on the host by should_use_small_k.
-    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst == 1 && small_k) {
-        return nwarps;
+    if (table_id == MMVQ_PARAMETERS_RDNA4) {
+        if (small_k) {
+            return nwarps;
+        }
+        return ncols_dst == 1 ? 1 : 2;  // 2..8 columns: two rows per block as the generic table
     }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
@@ -1312,7 +1317,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                (GGML_CUDA_CC_IS_RDNA(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && ncols_dst == 1 && rdna4_small_k_enabled()))) {
+                (GGML_CUDA_CC_IS_RDNA(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && rdna4_small_k_enabled()))) {
             use = false;
         }
 
