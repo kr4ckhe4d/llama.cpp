@@ -752,6 +752,57 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+// The fused gate/up/GLU kernels can also write the q8_1 copy of dst for the matmul that reads it next. A q8_1 group
+// (32 consecutive dst elements) is spread over several blocks, so each lane that stored an element counts it into
+// its group (after a fence); the warp that completes a group reads the 32 values back (device-scope loads) and
+// rounds them as quantize_q8_1 does, then resets the counter for the next kernel.
+
+// count the element at p (nullptr: none) into its group; the group index if this completed it, else -1. Call after a
+// __threadfence that follows the store.
+static __device__ __forceinline__ int mmvq_q8_count(const ggml_cuda_mm_fusion_args_device & fusion, const float * p) {
+    if (p == nullptr) {
+        return -1;
+    }
+    const int g = (int) ((p - fusion.q8_base) / QK8_1);
+    return atomicAdd(fusion.q8_cnt + g, 1u) == QK8_1 - 1 ? g : -1;
+}
+
+// the whole warp quantizes the groups that lanes 0..max_lanes-1 completed
+template <int max_lanes>
+static __device__ __forceinline__ void mmvq_q8_finish(const ggml_cuda_mm_fusion_args_device & fusion, const int done) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(max_lanes <= warp_size, "one row per lane");
+    const int lane = threadIdx.x;
+#pragma unroll
+    for (int src = 0; src < max_lanes; ++src) {
+        const int g = ggml_cuda_shfl(done, src, warp_size);
+        if (g < 0) {
+            continue;
+        }
+        __threadfence();
+        float xi = 0.0f;
+        if (lane < QK8_1) {
+#if defined(GGML_USE_HIP)
+            xi = __hip_atomic_load(fusion.q8_base + (int64_t) g*QK8_1 + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+            xi = __ldcg(fusion.q8_base + (int64_t) g*QK8_1 + lane);
+#endif
+        }
+        const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+        const float d    = amax / 127.0f;
+        const int8_t q   = amax == 0.0f ? 0 : roundf(xi / d);
+        const int  sum   = warp_reduce_sum<QK8_1, true>((int) q);
+        if (lane < QK8_1) {
+            block_q8_1 * yb = (block_q8_1 *) fusion.q8_out + g;
+            yb->qs[lane] = q;
+            if (lane == 0) {
+                yb->ds = make_half2(d, d * sum);
+                fusion.q8_cnt[g] = 0;
+            }
+        }
+    }
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -1013,6 +1064,26 @@ static __global__ void mul_mat_vec_q(
         }
     }
 
+    if constexpr (has_fusion && ncols_dst <= 4) {
+        if (fusion.q8_out != nullptr) {
+            // one fence, then all columns' counts in flight together
+            const bool stored = threadIdx.x < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst);
+            if (stored) {
+                __threadfence();
+            }
+            int done[ncols_dst];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                done[j] = mmvq_q8_count(fusion, stored ? dst + j*stride_col_dst + threadIdx.x : nullptr);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                mmvq_q8_finish<rows_per_cuda_block>(fusion, done[j]);
+            }
+        }
+    }
+
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
     }
@@ -1178,6 +1249,17 @@ static __global__ void mul_mat_vec_q_moe(
             }
         }
         dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
+    }
+
+    if constexpr (has_fusion) {
+        if (fusion.q8_out != nullptr) {
+            const bool stored = threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x);
+            if (stored) {
+                __threadfence();
+            }
+            mmvq_q8_finish<c_rows_per_block>(fusion, mmvq_q8_count(fusion,
+                stored ? dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x : nullptr));
+        }
     }
 
     if constexpr (!has_fusion) {
@@ -1695,6 +1777,13 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        if (fusion->q8_out) {
+            GGML_ASSERT(!fusion->shared_up && ggml_is_contiguous(dst) && dst->ne[0] % MATRIX_ROW_PADDING == 0);
+            GGML_ASSERT(ctx.q8_1_cache.counters && ggml_nelements(dst)/QK8_1 <= ggml_cuda_q8_1_cache::N_COUNTERS);
+            fusion_local.q8_out  = fusion->q8_out;
+            fusion_local.q8_cnt  = ctx.q8_1_cache.counters;
+            fusion_local.q8_base = (const float *) dst->data;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

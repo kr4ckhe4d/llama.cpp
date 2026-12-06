@@ -8874,6 +8874,44 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// gate + up + GLU, then the down matmul: the fused mul_mat_vec_q writes the down matmul's q8_1 input (qwen4exp FFN)
+struct test_ffn_q8_handoff : public test_case {
+    const ggml_type type;
+    const int64_t n;
+    const bool routed;
+
+    test_ffn_q8_handoff(ggml_type type, int64_t n, bool routed) : type(type), n(n), routed(routed) {}
+
+    std::string vars() override { return VARS_TO_STR3(type, n, routed); }
+    std::string op_desc(ggml_tensor *) override { return "FFN_Q8_HANDOFF"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 1024, ff = 512, n_exp = 8, n_used = 4;
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+        if (!routed) {
+            ggml_tensor * gate = ggml_new_tensor_2d(ctx, type, d, ff);
+            ggml_tensor * up   = ggml_new_tensor_2d(ctx, type, d, ff);
+            ggml_tensor * down = ggml_new_tensor_2d(ctx, type, ff, d);
+            ggml_tensor * glu  = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate, input), ggml_mul_mat(ctx, up, input));
+            return ggml_mul_mat(ctx, down, glu);
+        }
+        ggml_tensor * input_ids = ggml_reshape_3d(ctx, input, d, 1, n);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, d, ff, n_exp);
+        ggml_tensor * up   = ggml_new_tensor_3d(ctx, type, d, ff, n_exp);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type, ff, d, n_exp);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, input_ids, ids), ggml_mul_mat_id(ctx, up, input_ids, ids));
+        return ggml_mul_mat_id(ctx, down, glu, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 8);
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -14216,6 +14254,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
+    }
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K }) {
+        for (int64_t n : { 1, 2, 3, 4, 5 }) {
+            test_cases.emplace_back(new test_ffn_q8_handoff(type, n, false));
+            test_cases.emplace_back(new test_ffn_q8_handoff(type, n, true));
+        }
     }
     for (int64_t t : { 1, 3, 8, 9 }) {   // 9: not fused
         for (int64_t n_new : { 1, 2 }) {

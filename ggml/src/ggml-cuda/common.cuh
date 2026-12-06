@@ -1477,6 +1477,9 @@ struct ggml_cuda_internal_async;
 struct ggml_cuda_q8_1_cache {
     static constexpr int    N_SLOTS    = 8;
     static constexpr size_t SLOT_BYTES = 256*1024;
+    // completion counters for kernels that write a q8_1 copy from many blocks (each kernel leaves them at 0)
+    static constexpr int    N_COUNTERS = 16384;
+    unsigned int * counters = nullptr;
 
     struct slot {
         const char * src_begin = nullptr;
@@ -1554,6 +1557,9 @@ struct ggml_cuda_q8_1_cache {
             for (slot & e : s) {
                 CUDA_CHECK(cudaMalloc((void **) &e.buf, SLOT_BYTES));
             }
+            CUDA_CHECK(cudaMalloc((void **) &counters, N_COUNTERS*sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(counters, 0, N_COUNTERS*sizeof(unsigned int)));
+            CUDA_CHECK(cudaDeviceSynchronize());
         }
         enabled = true;
         clear();
@@ -1671,6 +1677,9 @@ struct ggml_cuda_q8_1_cache {
     ~ggml_cuda_q8_1_cache() {
         if (device >= 0) {
             ggml_cuda_set_device(device);
+            if (counters) {
+                CUDA_CHECK(cudaFree(counters));
+            }
             for (slot & e : s) {
                 if (e.buf) {
                     CUDA_CHECK(cudaFree(e.buf));
@@ -1800,6 +1809,8 @@ struct ggml_cuda_mm_fusion_args_host {
     int n_extra = 0;
     const ggml_tensor * x_extra[3] = {};
     ggml_tensor * dst_extra[3] = {};
+    // mmvq: also write the q8_1 copy of dst (a q8_1 cache slot for the next matmul), see mmvq_q8_epilogue
+    void * q8_out = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1817,6 +1828,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_extra[3] = {};
     float * dst_extra[3] = {};
     int row_start[4] = {};  // first row of each matrix in the grid, row_start[0] = 0
+    void         * q8_out  = nullptr;  // block_q8_1 per 32 consecutive dst elements (dst rows a multiple of 512)
+    unsigned int * q8_cnt  = nullptr;  // per group of 32 dst elements: elements written so far, back to 0 when done
+    const float  * q8_base = nullptr;  // dst->data
 };
 
 struct ggml_cuda_kernel_launch_params {

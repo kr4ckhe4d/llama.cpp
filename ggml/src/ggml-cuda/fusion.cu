@@ -3078,7 +3078,8 @@ static bool hc_pre_q8_enabled() {
 // The first quantized matmul after node `from` that reads all of t (the same memory, contiguous, rows of t->ne[0]) through
 // mul_mat_vec_q's q8_1 input: its src1, or nullptr. Stops at a node that writes t's memory. A slot published for it
 // is only a cache entry: if the matmul takes another path or never comes, nothing reads it.
-static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph, int from, const ggml_tensor * t, int max_scan) {
+static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph, int from, const ggml_tensor * t, int max_scan,
+        int64_t max_rows = SHEXP_GATE_MAX_T) {
     const char * b = (const char *) t->data;
     const char * e = b + ggml_nbytes(t);
     for (int k = from + 1; k < cgraph->n_nodes && k <= from + max_scan; ++k) {
@@ -3089,7 +3090,7 @@ static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph
                 continue;   // an f32/bf16 matmul (the MoE router) reads it as is
             }
             if (s1->type == GGML_TYPE_F32 && ggml_is_contiguous(s1) && ggml_nbytes(s1) == ggml_nbytes(t) &&
-                    s1->ne[0] == t->ne[0] && ggml_nrows(s1) <= SHEXP_GATE_MAX_T) {
+                    s1->ne[0] == t->ne[0] && ggml_nrows(s1) <= max_rows) {
                 return s1;
             }
             return nullptr;
@@ -3102,6 +3103,28 @@ static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph
         }
     }
     return nullptr;
+}
+
+// GGML_CUDA_MMVQ_Q8_OUT=0: the fused gate/up/GLU mul_mat_vec_q does not write the down matmul's q8_1 input
+static bool mmvq_q8_out_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_Q8_OUT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// a q8_1 cache slot for the matmul that reads the GLU output next, or nullptr
+static void * ggml_cuda_glu_q8_out(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int glu_idx) {
+    const ggml_tensor * glu = cgraph->nodes[glu_idx];
+    if (!mmvq_q8_out_enabled() || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[0] % MATRIX_ROW_PADDING != 0 || ggml_nelements(glu)/QK8_1 > ggml_cuda_q8_1_cache::N_COUNTERS ||
+            cuda_ctx->q8_1_cache.counters == nullptr) {
+        return nullptr;
+    }
+    const ggml_tensor * s1 = ggml_cuda_find_q8_consumer(cgraph, glu_idx, glu, 64, 64);
+    if (s1 == nullptr) {
+        return nullptr;
+    }
+    const size_t size = ggml_nrows(s1) * (s1->ne[0]/QK8_1) * sizeof(block_q8_1);
+    return cuda_ctx->q8_1_cache.reserve(s1, s1->ne[0], size, cuda_ctx->stream());
 }
 
 // GGML_CUDA_FUSE_KPOOL=0 turns off the fused Qwen4 QSA k-pool update
@@ -4283,6 +4306,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                fusion_data.q8_out     = ggml_cuda_glu_q8_out(cuda_ctx, cgraph, i + 2);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
