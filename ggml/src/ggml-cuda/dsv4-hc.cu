@@ -915,8 +915,14 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
 
     // 1024 threads, 8 rows (4 warps each) a block: every block reads all of x and gamma, so fewer, bigger blocks
     // cut that L2 traffic (33 blocks: 5.2 / 8.0 us at 1 / 3 tokens cache-warm, against 7.0 / 14.3 with 130 blocks of 256)
-    const dim3 grid_down((nrows + HC_MIX_DOWN_ROWS - 1) / HC_MIX_DOWN_ROWS, 1, 1);
-    const dim3 block_down(HC_MIX_DOWN_THREADS, 1, 1);
+    // GGML_CUDA_HC_MIX_DOWN_NARROW=0: 1024 threads / 8 rows at 1 token too (A/B); else 512 / 4 at 1 token (65 blocks
+    // instead of 33 on a 64-CU card; each block still reads all of x, which at 1 token is cheap)
+    // (traced at 1 token, n_embd 2048: 1024 / 8 rows 7.9 us, 512 / 4 6.7, 512 / 2 7.2, 256 / 2 6.9)
+    static const bool narrow_env = [] { const char * e = getenv("GGML_CUDA_HC_MIX_DOWN_NARROW"); return !(e && e[0] == '0'); }();
+    const bool narrow = T == 1 && narrow_env;
+    const int  rows_b = narrow ? HC_MIX_DOWN_ROWS/2 : HC_MIX_DOWN_ROWS;
+    const dim3 grid_down((nrows + rows_b - 1) / rows_b, 1, 1);
+    const dim3 block_down(narrow ? HC_MIX_DOWN_THREADS/2 : HC_MIX_DOWN_THREADS, 1, 1);
     const size_t smem = (size_t) T*K + (size_t) T*(K/QK8_0)*sizeof(float);
     GGML_ASSERT(n_embd == 2048 || n_embd == 2560);
     // with the hc_post folded into the down kernel, it writes the normalized streams, the new streams and the
@@ -945,10 +951,14 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
                lo_d, (float *) sc->data, slo1, nrows };
         slo1 = nrows;
     }
-    auto down_kernel = post ? (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>
-                                              : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>)
-                            : (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>
-                                              : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>);
+    constexpr int NTn = T == 1 ? HC_MIX_DOWN_THREADS/2 : HC_MIX_DOWN_THREADS, RWn = T == 1 ? HC_MIX_DOWN_ROWS/2 : HC_MIX_DOWN_ROWS;
+    auto down_kernel = narrow ?
+        (post ? (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, NTn, RWn, true>  : qwen4_hc_mix_down<T, 2560, NTn, RWn, true>)
+              : (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, NTn, RWn, false> : qwen4_hc_mix_down<T, 2560, NTn, RWn, false>)) :
+        (post ? (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>
+                                : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>)
+              : (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>
+                                : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>));
     ggml_cuda_kernel_launch(down_kernel, ggml_cuda_kernel_launch_params(grid_down, block_down, smem, ctx.stream()),
             (const float *) x->data, (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (x->nb[2]/sizeof(float)),
             (const float *) wn->data, (int64_t) (wn->ne[1] == 1 ? 0 : wn->nb[1]/sizeof(float)),
