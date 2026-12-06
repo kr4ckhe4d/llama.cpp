@@ -18,6 +18,8 @@ struct ggml_cuda_mm_fusion_args_host {
     int n_extra = 0;
     const ggml_tensor * x_extra[3] = {};
     ggml_tensor * dst_extra[3] = {};
+    // mmvq: also write the q8_1 copy of dst (a q8_1 cache slot for the next matmul), see mmvq_q8_epilogue
+    void * q8_out = nullptr;
 };
 
 struct ggml_cuda_mm_fusion_args_device {
@@ -37,6 +39,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_extra[3] = {};
     void * dst_extra[3] = {};
     int row_start[4] = {};  // first row of each matrix in the grid, row_start[0] = 0
+    void         * q8_out  = nullptr;  // block_q8_1 per 32 consecutive dst elements (dst rows a multiple of 512)
+    unsigned int * q8_cnt  = nullptr;  // per group of 32 dst elements: elements written so far, back to 0 when done
+    const float  * q8_base = nullptr;  // dst->data
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

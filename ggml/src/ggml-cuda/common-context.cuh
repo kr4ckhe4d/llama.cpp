@@ -186,6 +186,9 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 struct ggml_cuda_q8_1_cache {
     static constexpr int    N_SLOTS    = 8;
     static constexpr size_t SLOT_BYTES = 256*1024;
+    // completion counters for kernels that write a q8_1 copy from many blocks (each kernel leaves them at 0)
+    static constexpr int    N_COUNTERS = 16384;
+    unsigned int * counters = nullptr;
 
     struct slot {
         const char * src_begin = nullptr;
@@ -263,6 +266,9 @@ struct ggml_cuda_q8_1_cache {
             for (slot & e : s) {
                 CUDA_CHECK(cudaMalloc((void **) &e.buf, SLOT_BYTES));
             }
+            CUDA_CHECK(cudaMalloc((void **) &counters, N_COUNTERS*sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(counters, 0, N_COUNTERS*sizeof(unsigned int)));
+            CUDA_CHECK(cudaDeviceSynchronize());
         }
         enabled = true;
         clear();
@@ -380,6 +386,9 @@ struct ggml_cuda_q8_1_cache {
     ~ggml_cuda_q8_1_cache() {
         if (device >= 0) {
             ggml_cuda_set_device(device);
+            if (counters) {
+                CUDA_CHECK(cudaFree(counters));
+            }
             for (slot & e : s) {
                 if (e.buf) {
                     CUDA_CHECK(cudaFree(e.buf));
