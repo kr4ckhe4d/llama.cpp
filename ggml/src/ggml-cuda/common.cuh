@@ -1489,8 +1489,44 @@ struct ggml_cuda_q8_1_cache {
         uint64_t     used      = 0;
         bool         valid     = false;
         bool         pending   = false;
+        int64_t      nrows     = 0;
+        size_t       row_stride = 0;   // 0: rows not evenly strided
         char       * buf       = nullptr;
     };
+
+    // stride between consecutive rows when every row (flattened over dims 1-3) is the same distance apart, else 0.
+    // quantize_row_q8_1 writes row r of src1 to row r of the q8_1 buffer, so two views with the same first byte, row
+    // length, row count and row stride have the same q8_1 copy ([2048, 1, 3] for MUL_MAT_ID and [2048, 3] for MUL_MAT).
+    static size_t even_row_stride(const ggml_tensor * t) {
+        size_t r = 0, next = 0;
+        for (int k = 1; k < 4; ++k) {
+            if (t->ne[k] == 1) {
+                continue;
+            }
+            if (r == 0) {
+                r = t->nb[k];
+            } else if (t->nb[k] != next) {
+                return 0;
+            }
+            next = t->nb[k]*t->ne[k];
+        }
+        return r == 0 ? SIZE_MAX : r;   // a single row: any stride
+    }
+
+    static bool same_layout(const slot & x, const ggml_tensor * t) {
+        if (x.ne[0] != t->ne[0] || x.nb[0] != t->nb[0]) {
+            return false;
+        }
+        bool same = true;
+        for (int k = 1; k < 4; ++k) {
+            same = same && x.ne[k] == t->ne[k] && x.nb[k] == t->nb[k];
+        }
+        if (same) {
+            return true;
+        }
+        const size_t r = even_row_stride(t);
+        return x.row_stride != 0 && r != 0 && x.nrows == ggml_nrows(t) && (x.row_stride == r || x.nrows == 1);
+    }
 
     slot     s[N_SLOTS];
     uint64_t tick    = 0;
@@ -1537,6 +1573,8 @@ struct ggml_cuda_q8_1_cache {
         x.type        = src1->type;
         x.ne10_padded = ne10_padded;
         x.stream      = stream;
+        x.nrows       = ggml_nrows(src1);
+        x.row_stride  = even_row_stride(src1);
         for (int k = 0; k < 4; ++k) {
             x.ne[k] = src1->ne[k];
             x.nb[k] = src1->nb[k];
@@ -1606,8 +1644,7 @@ struct ggml_cuda_q8_1_cache {
         slot * victim = nullptr;
         for (slot & x : s) {
             if (x.valid && x.src_begin == b && x.type == src1->type && x.ne10_padded == ne10_padded && x.stream == stream &&
-                x.ne[0] == src1->ne[0] && x.ne[1] == src1->ne[1] && x.ne[2] == src1->ne[2] && x.ne[3] == src1->ne[3] &&
-                x.nb[0] == src1->nb[0] && x.nb[1] == src1->nb[1] && x.nb[2] == src1->nb[2] && x.nb[3] == src1->nb[3]) {
+                same_layout(x, src1)) {
                 x.used = ++tick;
                 hit = true;
                 return x.buf;
@@ -1625,17 +1662,9 @@ struct ggml_cuda_q8_1_cache {
         if (!victim->valid) {
             ++n_valid;
         }
-        victim->valid       = true;
-        victim->src_begin   = b;
-        victim->src_end     = b + ggml_nbytes(src1);
-        victim->type        = src1->type;
-        victim->ne10_padded = ne10_padded;
-        victim->stream      = stream;
-        victim->used        = ++tick;
-        for (int k = 0; k < 4; ++k) {
-            victim->ne[k] = src1->ne[k];
-            victim->nb[k] = src1->nb[k];
-        }
+        victim->valid = true;
+        set_key(*victim, src1, ne10_padded, stream);
+        victim->used  = ++tick;
         return victim->buf;
     }
 

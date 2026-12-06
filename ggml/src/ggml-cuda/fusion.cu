@@ -161,6 +161,28 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
+// GGML_CUDA_MMVQ_GLU_MULTI=0 keeps gate/up/GLU unfused at 2-4 columns (MTP verify passes)
+static bool mmvq_glu_multi_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_GLU_MULTI"); return e == nullptr || atoi(e) != 0; }();
+    return on;
+}
+
+// gate + up + GLU into one mul_mat_vec_q at 2-4 columns: the same dot products and reductions as the two matmuls
+static bool ggml_cuda_should_fuse_mul_mat_vec_q_glu_multi(const ggml_tensor * up, const ggml_tensor * gate) {
+    if (!mmvq_glu_multi_enabled() || up->op != GGML_OP_MUL_MAT || up->ne[1] < 2 || up->ne[1] > 4 || up->ne[2] != 1 ||
+            up->ne[3] != 1 || ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0)) {
+        return false;
+    }
+    const ggml_tensor * src0 = up->src[0];
+    const ggml_tensor * src1 = up->src[1];
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                                   src0->view_src;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return cc >= GGML_CUDA_CC_VOLTA && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
+           ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32;
+}
+
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -4254,7 +4276,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) || ggml_cuda_should_fuse_mul_mat_vec_q_glu_multi(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
