@@ -1819,14 +1819,19 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = src1_q8_1.get();
+        const size_t src1_q_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+        bool src1_q_hit = false;
+        char * src1_q_slot = ctx.q8_1_cache.get(src1, ne10_padded, src1_q_size, stream, src1_q_hit);
+        char * src1_q8_1 = src1_q_slot ? src1_q_slot : src1_q8_1_pool.alloc(src1_q_size);
+        if (!src1_q_hit) {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
+        src1_q8_1_d = src1_q8_1;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
