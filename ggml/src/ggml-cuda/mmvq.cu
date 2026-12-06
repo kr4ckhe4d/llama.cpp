@@ -506,6 +506,14 @@ static bool rdna4_small_k_enabled() {
     return on;
 }
 
+// On RDNA4 small_k pays only when one warp covers the whole row in one loop iteration (Q8_0 K <= 256, Q6_K K <= 512).
+// With more iterations a warp runs them back to back: Q6_K K = 2048 (8 blocks, 4 iterations) took 31.6 us against
+// 25.1 on the 8-warp block, Q8_0 K = 512 12.1 against 5.2. GGML_CUDA_RDNA4_SMALL_K_MULTI=1 allows it again (A/B).
+static bool rdna4_small_k_multi_iter() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA4_SMALL_K_MULTI"); return e && e[0] == '1'; }();
+    return on;
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
@@ -1318,6 +1326,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
                 (GGML_CUDA_CC_IS_RDNA(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && rdna4_small_k_enabled()))) {
+            use = false;
+        }
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && blocks_per_row_x > blocks_per_iter_1warp && !rdna4_small_k_multi_iter()) {
             use = false;
         }
 
