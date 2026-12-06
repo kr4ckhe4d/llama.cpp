@@ -3361,6 +3361,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+            cuda_ctx->q8_1_cache.clear();
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
@@ -3485,6 +3486,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                            cuda_ctx->q8_1_cache.invalidate(cgraph->nodes[j]);
+                        }
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3516,6 +3522,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                cuda_ctx->q8_1_cache.invalidate(node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -3623,6 +3630,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    cuda_ctx->q8_1_cache.prepare(cuda_ctx->device);   // before any capture: may allocate
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture

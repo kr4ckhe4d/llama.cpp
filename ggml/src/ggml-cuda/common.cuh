@@ -1470,6 +1470,128 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// q8_1 copies of matrix-vector inputs, reused when several matmuls read the same input (the routed and the shared
+// experts of a layer, k and v). Valid within one graph compute: cleared at its start, and a slot is dropped when a node
+// writes memory that overlaps its input. Lookups need the same stream, so concurrent streams never share a slot. The
+// slots are allocated before any graph capture and never move. GGML_CUDA_Q8_1_CACHE=0 turns it off.
+struct ggml_cuda_q8_1_cache {
+    static constexpr int    N_SLOTS    = 8;
+    static constexpr size_t SLOT_BYTES = 256*1024;
+
+    struct slot {
+        const char * src_begin = nullptr;
+        const char * src_end   = nullptr;
+        int64_t      ne[4]     = {};
+        size_t       nb[4]     = {};
+        ggml_type    type      = GGML_TYPE_COUNT;
+        int64_t      ne10_padded = 0;
+        cudaStream_t stream    = nullptr;
+        uint64_t     used      = 0;
+        bool         valid     = false;
+        char       * buf       = nullptr;
+    };
+
+    slot     s[N_SLOTS];
+    uint64_t tick    = 0;
+    int      device  = -1;
+    bool     enabled = false;
+    int      n_valid = 0;
+
+    static bool env_enabled() {
+        static const bool on = [] {
+            const char * e = getenv("GGML_CUDA_Q8_1_CACHE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        return on;
+    }
+
+    // call outside of any stream capture
+    void prepare(int dev) {
+        if (!env_enabled()) {
+            enabled = false;
+            return;
+        }
+        if (device < 0) {
+            device = dev;
+            ggml_cuda_set_device(dev);
+            for (slot & e : s) {
+                CUDA_CHECK(cudaMalloc((void **) &e.buf, SLOT_BYTES));
+            }
+        }
+        enabled = true;
+        clear();
+    }
+
+    void clear() {
+        for (slot & e : s) {
+            e.valid = false;
+        }
+        n_valid = 0;
+    }
+
+    void invalidate(const ggml_tensor * node) {
+        if (n_valid == 0 || node->data == nullptr) {
+            return;
+        }
+        const char * b = (const char *) node->data;
+        const char * e = b + ggml_nbytes(node);
+        for (slot & x : s) {
+            if (x.valid && b < x.src_end && x.src_begin < e) {
+                x.valid = false;
+                --n_valid;
+            }
+        }
+    }
+
+    // the slot buffer for src1's q8_1 copy (hit: already quantized), or nullptr when the cache does not apply
+    char * get(const ggml_tensor * src1, int64_t ne10_padded, size_t size, cudaStream_t stream, bool & hit) {
+        hit = false;
+        if (!enabled || size > SLOT_BYTES) {
+            return nullptr;
+        }
+        const char * b = (const char *) src1->data;
+        slot * victim = nullptr;
+        for (slot & x : s) {
+            if (x.valid && x.src_begin == b && x.type == src1->type && x.ne10_padded == ne10_padded && x.stream == stream &&
+                x.ne[0] == src1->ne[0] && x.ne[1] == src1->ne[1] && x.ne[2] == src1->ne[2] && x.ne[3] == src1->ne[3] &&
+                x.nb[0] == src1->nb[0] && x.nb[1] == src1->nb[1] && x.nb[2] == src1->nb[2] && x.nb[3] == src1->nb[3]) {
+                x.used = ++tick;
+                hit = true;
+                return x.buf;
+            }
+            if (!victim || (!x.valid && victim->valid) || (x.valid == victim->valid && x.used < victim->used)) {
+                victim = &x;
+            }
+        }
+        if (!victim->valid) {
+            ++n_valid;
+        }
+        victim->valid       = true;
+        victim->src_begin   = b;
+        victim->src_end     = b + ggml_nbytes(src1);
+        victim->type        = src1->type;
+        victim->ne10_padded = ne10_padded;
+        victim->stream      = stream;
+        victim->used        = ++tick;
+        for (int k = 0; k < 4; ++k) {
+            victim->ne[k] = src1->ne[k];
+            victim->nb[k] = src1->nb[k];
+        }
+        return victim->buf;
+    }
+
+    ~ggml_cuda_q8_1_cache() {
+        if (device >= 0) {
+            ggml_cuda_set_device(device);
+            for (slot & e : s) {
+                if (e.buf) {
+                    CUDA_CHECK(cudaFree(e.buf));
+                }
+            }
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1484,6 +1606,8 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    ggml_cuda_q8_1_cache q8_1_cache;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
