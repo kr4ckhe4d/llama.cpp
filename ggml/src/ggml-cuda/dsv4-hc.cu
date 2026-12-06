@@ -467,14 +467,26 @@ static __device__ __forceinline__ void hc_mix_warp_reduce(float * v) {
 static constexpr int HC_MIX_DOWN_THREADS = 1024;
 static constexpr int HC_MIX_DOWN_ROWS    = 8;
 
-template <int T, int NE, int NT, int ROWS>
+// The hc_post before a mix (sigmoid -> scale -> DSV4_HC_POST, no comb), folded into the down kernel: every block
+// rebuilds the new streams x = xo*p + res from the sublayer output and the old streams with dsv4_hc_post_f32's
+// expressions, and writes its share of them (the groups g with g % gridDim.x == blockIdx.x) to a scratch buffer that
+// the up kernel copies to the hc_post's output.
+struct qwen4_hc_post_in {
+    const float * xo;  int64_t so1;             // sublayer output [n_embd, T]
+    const float * res; int64_t sr1, sr2;        // old streams [n_embd, hc, T]
+    const float * pw;  int64_t sp0, sp1;        // raw post weights, the sigmoid's input [hc, T]
+    float gin, gout;                            // p = gout*sigmoid(gin*pw)
+    float * dst;       int64_t sd1, sd2;        // new streams [n_embd, hc, T] (a scratch buffer)
+};
+
+template <int T, int NE, int NT, int ROWS, bool POST>
 static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
         const float * __restrict__ x, const int64_t sx1, const int64_t sx2,
         const float * __restrict__ wn, const int64_t swn1,
         const block_q8_0 * __restrict__ wd, const int64_t swd1, const int nrows,
         float * __restrict__ xn, const int64_t sxn1,
         float * __restrict__ lo, const int64_t slo1,
-        const float eps, const float scale) {
+        const float eps, const float scale, const qwen4_hc_post_in pin) {
     constexpr int HC     = DSV4_HC;
     constexpr int NW     = NT / 32;                       // warps per block
     constexpr int WPR = NW / ROWS;  // warps per down row
@@ -508,7 +520,42 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     const int  ge   = gk - gh*n_embd;                    // first embedding column
     float4 xg[QK8_0/4];
     float4 wg[QK8_0/4];
-    {
+    const bool g_own = POST && g_in && g % gridDim.x == blockIdx.x;   // this block writes the group's outputs
+    if constexpr (POST) {
+        float praw = pin.pw[gh*pin.sp0 + gt*pin.sp1];
+        const float4 * op  = (const float4 *) (pin.xo  + ge + gt*pin.so1);
+        const float4 * rp  = (const float4 *) (pin.res + ge + gh*pin.sr1 + gt*pin.sr2);
+        const float4 * wp4 = (const float4 *) (wn + ge + gh*swn1);
+        float4 og[QK8_0/4];
+#pragma unroll
+        for (int i = 0; i < QK8_0/4; ++i) {
+            og[i] = op[i];
+        }
+#pragma unroll
+        for (int i = 0; i < QK8_0/4; ++i) {
+            xg[i] = rp[i];
+        }
+#pragma unroll
+        for (int i = 0; i < QK8_0/4; ++i) {
+            wg[i] = wp4[i];
+        }
+        const float p = pin.gout * (1.0f / (1.0f + expf(-(pin.gin * praw))));
+#pragma unroll
+        for (int i = 0; i < QK8_0/4; ++i) {
+            float s0 = og[i].x * p; s0 += xg[i].x;
+            float s1 = og[i].y * p; s1 += xg[i].y;
+            float s2 = og[i].z * p; s2 += xg[i].z;
+            float s3 = og[i].w * p; s3 += xg[i].w;
+            xg[i] = make_float4(s0, s1, s2, s3);
+        }
+        if (g_own) {
+            float4 * dp = (float4 *) (pin.dst + ge + gh*pin.sd1 + gt*pin.sd2);
+#pragma unroll
+            for (int i = 0; i < QK8_0/4; ++i) {
+                dp[i] = xg[i];
+            }
+        }
+    } else {
         const float4 * xp = (const float4 *) (x  + ge + gh*sx1 + gt*sx2);
         const float4 * wp4 = (const float4 *) (wn + ge + gh*swn1);
 #pragma unroll
@@ -588,9 +635,21 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     }
     __syncthreads();
 
-    // 2. this block's slice of the normalized streams (f32, read by hc_pre in the second kernel)
+    // 2. this block's slice of the normalized streams (f32, read by hc_pre in the second kernel); with POST, the
+    //    owned groups from the registers (x * inv * gamma as below)
+    if constexpr (POST) {
+        if (g_own) {
+            const float iv = inv[gt*HC + gh];
+            float4 * dq = (float4 *) (xn + gk + gt*sxn1);
+#pragma unroll
+            for (int i = 0; i < QK8_0/4; ++i) {
+                dq[i] = make_float4(xg[i].x * iv * wg[i].x, xg[i].y * iv * wg[i].y,
+                                    xg[i].z * iv * wg[i].z, xg[i].w * iv * wg[i].w);
+            }
+        }
+    }
     const int chunk = (K + gridDim.x - 1) / gridDim.x;
-    for (int j = tid; j < T*chunk; j += NT) {
+    for (int j = tid; !POST && j < T*chunk; j += NT) {
         const int t = j / chunk;
         const int k = blockIdx.x*chunk + (j - t*chunk);
         if (k < K) {
@@ -643,6 +702,14 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     }
 }
 
+// with the hc_post folded into the down kernel, the down kernel writes only scratch memory (the graph may have put
+// the hc_post output or the down+inject rows in the memory of the post weights, which every down block reads); the up
+// kernel copies the new streams (xs -> xd) and the down+inject rows (ls -> ld) to the graph tensors
+struct qwen4_hc_mix_copy {
+    const float * xs; float * xd; int64_t sxd1, sxd2;
+    const float * ls; float * ld; int64_t sld1; int nrows;
+};
+
 // the up kernel: 16 warps of 2 embedding columns, so a block holds one q8_1 group (32 columns) of pre
 static constexpr int HC_MIX_UP_THREADS = 512;
 static constexpr int HC_MIX_UP_WARPS   = HC_MIX_UP_THREADS / 32;
@@ -656,7 +723,8 @@ static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
         const block_q8_0 * __restrict__ wu, const int64_t swu1,
         const float * __restrict__ xn, const int64_t sxn1,
         float * __restrict__ dst, const int64_t sd1,
-        const int n_embd, const float pre_scale, block_q8_1 * __restrict__ yq) {
+        const int n_embd, const float pre_scale, block_q8_1 * __restrict__ yq,
+        const qwen4_hc_mix_copy cp) {
     constexpr int HC = DSV4_HC;
     constexpr int n_lo = NLO;
     constexpr int nb   = NLO / QK8_0;                 // q8_0 blocks per up row
@@ -809,12 +877,28 @@ static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
             }
         }
     }
+    // with the hc_post folded into the down kernel: copy the new streams of this block's columns from the scratch
+    // buffer to the hc_post's output (the down kernel could not write it: it may share memory with the post weights
+    // that all down blocks read)
+    if (cp.xs) {
+        if (tid < T*HC*HC_MIX_EPB) {
+            const int t = tid / (HC*HC_MIX_EPB);
+            const int h = (tid / HC_MIX_EPB) % HC;
+            const int e = blockIdx.x*HC_MIX_EPB + tid % HC_MIX_EPB;
+            cp.xd[e + h*cp.sxd1 + t*cp.sxd2] = cp.xs[e + h*n_embd + t*HC*n_embd];
+        }
+        // and the down+inject rows (the inject rows feed the next combine)
+        for (int k = blockIdx.x*HC_MIX_UP_THREADS + tid; k < T*cp.nrows; k += gridDim.x*HC_MIX_UP_THREADS) {
+            const int t = k / cp.nrows;
+            cp.ld[k - t*cp.nrows + t*cp.sld1] = cp.ls[k];
+        }
+    }
 }
 
 template <int T>
 static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre,
-        const ggml_tensor * mm_src1) {
+        const ggml_tensor * mm_src1, ggml_tensor * post, const ggml_tensor * post_sig, const ggml_tensor * post_scale) {
     const ggml_tensor * x  = rms->src[0];
     const ggml_tensor * wn = mul->src[1];
     const ggml_tensor * wd = down->src[0];
@@ -834,16 +918,44 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     const dim3 grid_down((nrows + HC_MIX_DOWN_ROWS - 1) / HC_MIX_DOWN_ROWS, 1, 1);
     const dim3 block_down(HC_MIX_DOWN_THREADS, 1, 1);
     const size_t smem = (size_t) T*K + (size_t) T*(K/QK8_0)*sizeof(float);
-    auto down_kernel = n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>
-                                      : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>;
     GGML_ASSERT(n_embd == 2048 || n_embd == 2560);
+    // with the hc_post folded into the down kernel, it writes the normalized streams, the new streams and the
+    // down+inject rows to a scratch buffer (see qwen4_hc_mix_copy)
+    qwen4_hc_post_in  pin = {};
+    qwen4_hc_mix_copy cp  = {};
+    ggml_cuda_pool_alloc<float> xn_tmp(ctx.pool());
+    float * xn = (float *) mul->data;
+    int64_t sxn1 = (int64_t) (mul->nb[2]/sizeof(float));
+    float * lo_d = (float *) sc->data;
+    int64_t slo1 = (int64_t) (sc->nb[1]/sizeof(float));
+    if (post) {
+        const ggml_tensor * xo  = post->src[0];
+        const ggml_tensor * res = post->src[1];
+        const ggml_tensor * pw  = post_sig->src[0];
+        pin = { (const float *) xo->data, (int64_t) (xo->nb[1]/sizeof(float)),
+                (const float *) res->data, (int64_t) (res->nb[1]/sizeof(float)), (int64_t) (res->nb[2]/sizeof(float)),
+                (const float *) pw->data, (int64_t) (pw->nb[0]/sizeof(float)), (int64_t) (pw->nb[1]/sizeof(float)),
+                1.0f, ggml_get_op_params_f32(post_scale, 0),
+                nullptr, n_embd, K };
+        xn   = xn_tmp.alloc((size_t) 2*T*K + (size_t) T*nrows);
+        sxn1 = K;
+        pin.dst = xn + T*K;
+        lo_d = xn + 2*T*K;
+        cp = { pin.dst, (float *) post->data, (int64_t) (post->nb[1]/sizeof(float)), (int64_t) (post->nb[2]/sizeof(float)),
+               lo_d, (float *) sc->data, slo1, nrows };
+        slo1 = nrows;
+    }
+    auto down_kernel = post ? (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>
+                                              : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, true>)
+                            : (n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>
+                                              : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS, false>);
     ggml_cuda_kernel_launch(down_kernel, ggml_cuda_kernel_launch_params(grid_down, block_down, smem, ctx.stream()),
             (const float *) x->data, (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (x->nb[2]/sizeof(float)),
             (const float *) wn->data, (int64_t) (wn->ne[1] == 1 ? 0 : wn->nb[1]/sizeof(float)),
             (const block_q8_0 *) wd->data, (int64_t) (wd->nb[1]/sizeof(block_q8_0)), nrows,
-            (float *) mul->data, (int64_t) (mul->nb[2]/sizeof(float)),
-            (float *) sc->data, (int64_t) (sc->nb[1]/sizeof(float)),
-            eps, scale);
+            xn, sxn1,
+            lo_d, slo1,
+            eps, scale, pin);
 
     block_q8_1 * yq = nullptr;
     if (mm_src1) {
@@ -857,20 +969,20 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     auto up_kernel = n_lo == 128 ? qwen4_hc_mix_up_pre<T, 128> : n_lo == 256 ? qwen4_hc_mix_up_pre<T, 256> : qwen4_hc_mix_up_pre<T, 512>;
     GGML_ASSERT(n_lo == 128 || n_lo == 256 || n_lo == 512);
     ggml_cuda_kernel_launch(up_kernel, ggml_cuda_kernel_launch_params(grid_up, block_up, 0, ctx.stream()),
-            (const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)),
+            post ? (const float *) lo_d : (const float *) lo->data, post ? slo1 : (int64_t) (lo->nb[1]/sizeof(float)),
             (const block_q8_0 *) wu->data, (int64_t) (wu->nb[1]/sizeof(block_q8_0)),
-            (const float *) mul->data, (int64_t) (mul->nb[2]/sizeof(float)),
+            (const float *) xn, sxn1,
             (float *) pre->data, (int64_t) (pre->nb[1]/sizeof(float)),
-            n_embd, pscale, yq);
+            n_embd, pscale, yq, cp);
 }
 
 void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre,
-        const ggml_tensor * mm_src1) {
+        const ggml_tensor * mm_src1, ggml_tensor * post, const ggml_tensor * post_sig, const ggml_tensor * post_scale) {
     switch (rms->src[0]->ne[2]) {
-        case 1: qwen4_hc_mix_launch<1>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
-        case 2: qwen4_hc_mix_launch<2>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
-        case 3: qwen4_hc_mix_launch<3>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
+        case 1: qwen4_hc_mix_launch<1>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1, post, post_sig, post_scale); break;
+        case 2: qwen4_hc_mix_launch<2>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1, post, post_sig, post_scale); break;
+        case 3: qwen4_hc_mix_launch<3>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1, post, post_sig, post_scale); break;
         default: GGML_ABORT("qwen4 hc mix: unsupported token count");
     }
 }

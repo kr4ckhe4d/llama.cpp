@@ -14,9 +14,12 @@ static constexpr int HC_MIX_NHC    = 4;   // streams (DSV4_HC)
 static constexpr int HC_MIX_EPB    = 32;  // embedding columns per block of the up kernel (16 warps x 2): one q8_1 group
 // mm_src1 (nullable): the input of the first quantized matmul reading pre; the up kernel then also writes pre's q8_1
 // copy into a q8_1 cache slot for it
+// post (nullable): the DSV4_HC_POST (no comb) whose output the mix reads, with its fused SIGMOID (post_sig) and SCALE
+// (post_scale) weights; the down kernel then computes and writes the new streams itself
 void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre,
-        const ggml_tensor * mm_src1);
+        const ggml_tensor * mm_src1, ggml_tensor * post = nullptr, const ggml_tensor * post_sig = nullptr,
+        const ggml_tensor * post_scale = nullptr);
 
 // Qwen4 shared-expert gate and the sum with the routed experts, 4 nodes as one kernel (see dsv4-hc.cu):
 //   g = sigmoid(MUL_MAT(w [n_embd, 1] f32, x [n_embd, T])); out = moe + shexp*g

@@ -3069,6 +3069,73 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     return !overlap(mul, sc) && !overlap(mul, pre) && !overlap(sc, pre);
 }
 
+// GGML_CUDA_FUSE_HC_POST_MIX=0: the hc_post before a hyper-connection mix stays a separate kernel (A/B testing)
+static bool hc_post_mix_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_POST_MIX"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// nodes i..i+2 are SIGMOID SCALE DSV4_HC_POST (no comb) and i+3..i+13 a hyper-connection mix that reads the hc_post's
+// output: the mix's down kernel computes the new streams itself. Every down block reads all of the sublayer output,
+// the old streams and the post weights, and the graph often puts the hc_post output or the down+inject rows in the
+// post weights' memory, so the down kernel writes only scratch memory and the up kernel copies to the graph tensors.
+static bool ggml_cuda_match_qwen4_hc_post_mix(const ggml_cgraph * cgraph, int i) {
+    if (i + 14 > cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * sig  = cgraph->nodes[i + 0];
+    const ggml_tensor * scl  = cgraph->nodes[i + 1];
+    const ggml_tensor * post = cgraph->nodes[i + 2];
+    const ggml_tensor * rms  = cgraph->nodes[i + 3];
+    if (post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM || rms->src[0] != post ||
+            post->src[2] != scl || scl->src[0] != sig || post->src[3] != nullptr) {
+        static const bool dbg = getenv("GGML_CUDA_HC_POST_MIX_DBG") != nullptr;
+        if (dbg && post->op == GGML_OP_DSV4_HC_POST) {
+            GGML_LOG_INFO("hc_post_mix: next %s(%s) %s(%s) %s src3 %p\n", ggml_op_desc(rms), rms->name,
+                    ggml_op_desc(cgraph->nodes[i + 4]), cgraph->nodes[i + 4]->name, ggml_op_desc(cgraph->nodes[i + 5]),
+                    (void *) post->src[3]);
+        }
+        return false;
+    }
+    if (!ggml_cuda_match_qwen4_hc_mix(cgraph, i + 3)) {
+        static const bool dbg = getenv("GGML_CUDA_HC_POST_MIX_DBG") != nullptr;
+        if (dbg) {
+            GGML_LOG_INFO("hc_post_mix: mix rejected at %s\n", rms->name);
+        }
+        return false;
+    }
+    if (!ggml_cuda_match_qwen4_hc_mix(cgraph, i + 3)) {
+        return false;
+    }
+    const ggml_tensor * xo  = post->src[0];
+    const ggml_tensor * res = post->src[1];
+    const ggml_tensor * pw  = sig->src[0];
+    const int64_t E = post->ne[0];
+    const int64_t T = post->ne[2];
+    if (xo->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || pw->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+            xo->ne[0] != E || xo->ne[1] != T || xo->ne[2] != 1 || xo->ne[3] != 1 ||
+            res->ne[0] != E || res->ne[1] != HC_MIX_NHC || res->ne[2] != T || res->ne[3] != 1 ||
+            pw->ne[0] != HC_MIX_NHC || pw->ne[1] != T || pw->ne[2] != 1 || pw->ne[3] != 1 ||
+            xo->nb[0] != sizeof(float) || res->nb[0] != sizeof(float) || post->nb[0] != sizeof(float) ||
+            pw->nb[0] % sizeof(float) != 0 || pw->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    // float4 loads and stores
+    if ((uintptr_t) xo->data % 16 != 0 || xo->nb[1] % 16 != 0 || (uintptr_t) res->data % 16 != 0 ||
+            res->nb[1] % 16 != 0 || res->nb[2] % 16 != 0 || (uintptr_t) post->data % 16 != 0 ||
+            post->nb[1] % 16 != 0 || post->nb[2] % 16 != 0) {
+        return false;
+    }
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    // the down kernel writes only scratch memory; the up kernel then writes post, sc and pre (checked by the mix
+    // matcher against each other and the weights) while reading scratch memory and the up weights
+    return !overlap(post, cgraph->nodes[i + 3 + 8]->src[0]);
+}
+
 // GGML_CUDA_HC_PRE_Q8=0: the hc mix up kernel does not write pre's q8_1 copy for the next matmul
 static bool hc_pre_q8_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_PRE_Q8"); return !(e && e[0] == '0'); }();
@@ -4467,6 +4534,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    // Qwen4 hyper-connection combine followed by the next mix: the mix's down kernel does the combine
+    if (node->op == GGML_OP_UNARY && hc_mix_fusion_enabled() && hc_post_mix_enabled() && hc_post_sigmoid_fusion_enabled() &&
+            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
+            ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f && ggml_cuda_match_qwen4_hc_post_mix(cgraph, i)) {
+        const int j = i + 3;
+        const ggml_tensor * pre = cgraph->nodes[j + 10];
+        const ggml_tensor * mm_src1 = hc_pre_q8_enabled() && ggml_is_contiguous(pre) &&
+                pre->ne[0] % MATRIX_ROW_PADDING == 0 ? ggml_cuda_find_q8_consumer(cgraph, j + 10, pre, 64) : nullptr;
+        ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, cgraph->nodes[j], cgraph->nodes[j + 1], cgraph->nodes[j + 4], cgraph->nodes[j + 5],
+                cgraph->nodes[j + 7], cgraph->nodes[j + 8], cgraph->nodes[j + 10], mm_src1,
+                cgraph->nodes[i + 2], node, cgraph->nodes[i + 1]);
+        return 13;
     }
 
     // Qwen4 hyper-connection combine: w = 2 * sigmoid(inject), then hc_post (no scale before the sigmoid);
