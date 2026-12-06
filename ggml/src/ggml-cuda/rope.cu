@@ -1023,3 +1023,151 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// ---- Qwen4 QSA pooled indexer key ----
+// build_qsa_sel's cache update, nodes FILL ... SET_ROWS: the raw indexer keys of this ubatch go into the f16 cache rows
+// (CONCAT with a FILL into the pooled half, SET_ROWS), then each new pool's key is the mean of its kpool member rows
+// (GET_ROWS, CONT + ADDs in order, SCALE), RMS_NORM * w, ROPE (multi), and SET_ROWS into the pooled half of its rep row.
+// One block: the raw rows are written first, then one warp per new pool repeats each op's arithmetic (rms_norm_f32's
+// 32-thread float4 path, rope_multi per pair, the f16 conversions of set_rows and get_rows).
+static constexpr int KPOOL_D = 128;
+
+static __device__ __forceinline__ int64_t kpool_idx(const void * p, const bool is64, const int64_t i) {
+    return is64 ? ((const int64_t *) p)[i] : (int64_t) ((const int32_t *) p)[i];
+}
+
+static __global__ void __launch_bounds__(128) qwen4_kpool_update(
+        const float * kraw, const int64_t kraw_s1, const int T, const float fill_v,
+        half * c1, const int64_t c1_s1, const void * idx1, const bool idx1_64, const int64_t idx1_s,
+        const half * g, const int64_t g_s1, const int32_t * gidx, const int kpool, const int n_new,
+        const float scale, const float bias, const float eps, const float * w,
+        const int n_dims, const int n_offs, const int32_t * pos, const float freq_scale, const float ext_factor,
+        const float attn_factor, const rope_corr_dims corr_dims, const float theta_scale,
+        const mrope_sections sections, const bool is_imrope,
+        half * c2, const int64_t c2_s1, const void * idx2, const bool idx2_64, const int64_t idx2_s) {
+    __shared__ float sm[4][KPOOL_D];
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    // 1. CONCAT(k_raw, fill) -> SET_ROWS (f32 -> f16)
+    for (int e = threadIdx.x; e < 2*KPOOL_D*T; e += blockDim.x) {
+        const int t = e / (2*KPOOL_D);
+        const int c = e % (2*KPOOL_D);
+        const float v = c < KPOOL_D ? kraw[t*kraw_s1 + c] : fill_v;
+        c1[kpool_idx(idx1, idx1_64, t*idx1_s)*c1_s1 + c] = ggml_cuda_cast<half>(v);
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    for (int p = warp; p < n_new; p += 4) {
+        // 2. GET_ROWS (f16 -> f32) of the members, CONT of the first, ADDs in member order, SCALE
+        float4 s;
+        for (int m = 0; m < kpool; ++m) {
+            const half * row = g + (int64_t) gidx[p*kpool + m]*g_s1 + 4*lane;
+            const float4 v = make_float4(ggml_cuda_cast<float>(row[0]), ggml_cuda_cast<float>(row[1]),
+                                         ggml_cuda_cast<float>(row[2]), ggml_cuda_cast<float>(row[3]));
+            if (m == 0) {
+                s = v;
+            } else {
+                s.x = s.x + v.x;
+                s.y = s.y + v.y;
+                s.z = s.z + v.z;
+                s.w = s.w + v.w;
+            }
+        }
+        float4 x;
+        x.x = scale * s.x + bias;
+        x.y = scale * s.y + bias;
+        x.z = scale * s.z + bias;
+        x.w = scale * s.w + bias;
+
+        // 3. rms_norm_f32 (block_reduce<SUM, 32> is one warp reduction) with the fused MUL
+        float tmp = 0.0f;
+        tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
+        tmp = block_reduce_policy<block_reduce_method::SUM, float>::reduce(tmp);
+        const float rs = rsqrtf(tmp / KPOOL_D + eps);
+        const float4 m4 = ((const float4 *) w)[lane];
+        float4 r = make_float4(rs*x.x, rs*x.y, rs*x.z, rs*x.w);
+        r.x *= m4.x;
+        r.y *= m4.y;
+        r.z *= m4.z;
+        r.w *= m4.w;
+        ((float4 *) sm[warp])[lane] = r;
+        __syncwarp();
+
+        // 4. rope_multi (forward, no freq factors) on row p of [D, 1, n_new], then SET_ROWS (f32 -> f16)
+        half * dst = c2 + kpool_idx(idx2, idx2_64, p*idx2_s)*c2_s1;
+        const float * xr = sm[warp];
+        for (int k = lane; k < KPOOL_D/2; k += 32) {
+            const int i0 = 2*k;
+            if (i0 < n_offs || i0 >= n_offs + n_dims) {
+                dst[i0 + 0] = ggml_cuda_cast<half>(xr[i0 + 0]);
+                dst[i0 + 1] = ggml_cuda_cast<half>(xr[i0 + 1]);
+                continue;
+            }
+            const int iw = i0 - n_offs;
+            const float theta_base = pos[rope_mrope_pos_idx(iw, p, n_new, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
+            const float freq_factor = 1.0f;
+            float cos_theta;
+            float sin_theta;
+            rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+            const float x0 = xr[i0/2 + n_offs/2 + 0];
+            const float x1 = xr[i0/2 + n_offs/2 + n_dims/2];
+            // rope_multi's contraction, rounded to f32 first: the cache SET_ROWS converts the f32 rope output.
+            // Without the barrier hipcc folds the f16 conversion into the fma (v_fma_mixlo_f16, one rounding).
+            float y0 = __fmaf_rn(x0, cos_theta, -__fmul_rn(x1, sin_theta));
+            float y1 = __fmaf_rn(x1, cos_theta,  __fmul_rn(x0, sin_theta));
+            asm volatile("" : "+v"(y0), "+v"(y1));
+            dst[i0/2 + n_offs/2 + 0]        = ggml_cuda_cast<half>(y0);
+            dst[i0/2 + n_offs/2 + n_dims/2] = ggml_cuda_cast<half>(y1);
+        }
+        __syncwarp();
+    }
+}
+
+void ggml_cuda_op_qwen4_kpool_update(ggml_backend_cuda_context & ctx, const ggml_tensor * fill, const ggml_tensor * concat,
+        const ggml_tensor * sr1, const ggml_tensor * gr, const ggml_tensor * sc, const ggml_tensor * rms,
+        const ggml_tensor * mul, const ggml_tensor * rope, const ggml_tensor * sr2, int kpool) {
+    const ggml_tensor * kraw = concat->src[0];
+    const ggml_tensor * w    = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    float fill_v, scale, bias, eps;
+    memcpy(&fill_v, fill->op_params, sizeof(float));
+    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    const int n_offs     = ((const int32_t *) rope->op_params)[15];
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    mrope_sections sections;
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+    memcpy(&sections.v,  (const int32_t *) rope->op_params + 11, sizeof(int)*4);
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    const int T     = (int) kraw->ne[1];
+    const int n_new = (int) (rope->src[0]->ne[2]);
+    const ggml_tensor * i1 = sr1->src[1];
+    const ggml_tensor * i2 = sr2->src[1];
+    const size_t hs = sizeof(half);
+    ggml_cuda_kernel_launch(qwen4_kpool_update, ggml_cuda_kernel_launch_params(dim3(1, 1, 1), dim3(128, 1, 1), 0, ctx.stream()),
+            (const float *) kraw->data, (int64_t) (kraw->nb[1]/sizeof(float)), T, fill_v,
+            (half *) sr1->data, (int64_t) (sr1->nb[1]/hs), i1->data, i1->type == GGML_TYPE_I64,
+            (int64_t) (i1->nb[0]/ggml_type_size(i1->type)),
+            (const half *) gr->src[0]->data, (int64_t) (gr->src[0]->nb[1]/hs), (const int32_t *) gr->src[1]->data, kpool, n_new,
+            scale, bias, eps, (const float *) w->data,
+            n_dims, n_offs, (const int32_t *) rope->src[1]->data, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+            sections, is_imrope,
+            (half *) sr2->data, (int64_t) (sr2->nb[1]/hs), i2->data, i2->type == GGML_TYPE_I64,
+            (int64_t) (i2->nb[0]/ggml_type_size(i2->type)));
+}

@@ -5665,6 +5665,106 @@ struct test_qwen4_gdn_prep : public test_case {
     }
 };
 
+// the qwen4exp QSA k-pool cache update (build_qsa_sel): raw indexer keys into the f16 cache rows, then each new pool's
+// key (mean of kpool member rows, rms_norm * w, multi rope) into the pooled half of its rep row; fused for 1..8 tokens
+struct test_qwen4_kpool : public test_case {
+    const int64_t n_tokens;
+    const int64_t n_new;
+    const int     mode;
+
+    test_qwen4_kpool(int64_t n_tokens = 1, int64_t n_new = 1, int mode = GGML_ROPE_TYPE_IMROPE)
+        : n_tokens(n_tokens), n_new(n_new), mode(mode) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_KPOOL";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_tokens, n_new, mode);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    static constexpr int64_t D = 128, n_cells = 64, kpool = 4;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int64_t> cells(n_cells);
+        for (int64_t i = 0; i < n_cells; ++i) {
+            cells[i] = i;
+        }
+        std::shuffle(cells.begin(), cells.end(), std::default_random_engine(1234));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            const std::string name = t->name;
+            if (name == "k_idxs") {          // distinct cells for this ubatch's tokens
+                std::vector<int64_t> v(cells.begin(), cells.begin() + n_tokens);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int64_t));
+            } else if (name == "rep_idxs") { // distinct rep rows, one of them a token's own row
+                std::vector<int64_t> v(cells.begin() + n_tokens - 1, cells.begin() + n_tokens - 1 + n_new);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int64_t));
+            } else if (name == "members") {  // the members include the cells written in this ubatch
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] = (int32_t) cells[(i*7 + 3) % (n_tokens + 8)];
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
+            } else if (name == "pos") {
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] = (int32_t) (100 + 37*i);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2*D, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_tokens);
+        ggml_set_name(k_raw, "k_raw");
+        ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(k_idxs, "k_idxs");
+        ggml_tensor * members = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kpool*n_new);
+        ggml_set_name(members, "members");
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*n_new);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
+        ggml_set_name(rep, "rep_idxs");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        ggml_set_name(w, "k_norm");
+
+        ggml_tensor * pzero  = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_tokens), 0.0f);
+        ggml_tensor * packed = ggml_reshape_2d(ctx, ggml_concat(ctx, k_raw, pzero, 0), 2*D, n_tokens);
+        ggml_tensor * sr1    = ggml_set_rows(ctx, cache, packed, k_idxs);
+
+        // the raw half, read back after the write (a view of the SET_ROWS result orders the two)
+        ggml_tensor * raw  = ggml_view_2d(ctx, sr1, D, n_cells, sr1->nb[1], 0);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, ggml_get_rows(ctx, raw, members), D, kpool, n_new);
+        ggml_tensor * pooled = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx, rows, D, n_new, rows->nb[2], i*rows->nb[1]);
+            pooled = pooled ? ggml_add(ctx, pooled, slice) : ggml_cont(ctx, slice);
+        }
+        pooled = ggml_scale(ctx, pooled, 1.0f/(float) kpool);
+        pooled = ggml_mul(ctx, ggml_rms_norm(ctx, pooled, 1e-6f), w);
+        pooled = ggml_reshape_3d(ctx, pooled, D, 1, n_new);
+        int sections[GGML_MROPE_SECTIONS] = { 11, 11, 10, 0 };
+        pooled = ggml_rope_multi(ctx, pooled, pos, nullptr, 64, sections, mode, 262144, 1e7f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        pooled = ggml_reshape_2d(ctx, pooled, D, n_new);
+
+        ggml_tensor * pooled_dst = ggml_view_2d(ctx, sr1, D, n_cells, sr1->nb[1], D*ggml_element_size(sr1));
+        ggml_tensor * out = ggml_set_rows(ctx, pooled_dst, pooled, rep);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the qwen4exp GDN output: gated norm MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) then the ssm_out matmul (Q8_0); fused for
 // 1..8 tokens, the fused kernel also writing the matmul's q8_1 input
 struct test_qwen4_gdn_out : public test_case {
@@ -14116,6 +14216,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
+    }
+    for (int64_t t : { 1, 3, 8, 9 }) {   // 9: not fused
+        for (int64_t n_new : { 1, 2 }) {
+            test_cases.emplace_back(new test_qwen4_kpool(t, n_new, GGML_ROPE_TYPE_IMROPE));
+            test_cases.emplace_back(new test_qwen4_kpool(t, n_new, GGML_ROPE_TYPE_MROPE));
+        }
     }
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));

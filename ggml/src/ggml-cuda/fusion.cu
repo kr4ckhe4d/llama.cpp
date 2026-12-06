@@ -3082,6 +3082,162 @@ static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph
     return nullptr;
 }
 
+// GGML_CUDA_FUSE_KPOOL=0 turns off the fused Qwen4 QSA k-pool update
+static bool kpool_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_KPOOL"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// the tensor under a chain of views/reshapes
+static const ggml_tensor * ggml_cuda_view_base(const ggml_tensor * t) {
+    while (t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// qwen4exp build_qsa_sel cache update, compute nodes from i (views and reshapes in between):
+//   FILL CONCAT(k_raw, fill) SET_ROWS(cache rows) GET_ROWS(cache raw half) CONT ADD*(kpool-1) SCALE RMS_NORM MUL ROPE
+//   SET_ROWS(cache pooled half)
+struct qwen4_kpool_match {
+    int cc, sr1, gr, sc, rms, mul, rope, sr2, kpool;
+};
+
+static bool ggml_cuda_match_qwen4_kpool(const ggml_cgraph * cgraph, int i, qwen4_kpool_match & m) {
+    int idx[24];
+    int n = 0;
+    for (int k = i; k < cgraph->n_nodes && k < i + 64 && n < 24; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        idx[n++] = k;
+        if (t->op == GGML_OP_SET_ROWS && n > 3) {
+            break;
+        }
+    }
+    auto N = [&](int j) { return cgraph->nodes[idx[j]]; };
+    if (n < 12) {
+        return false;
+    }
+    const ggml_tensor * fill = N(0), * concat = N(1), * sr1 = N(2), * gr = N(3), * cont = N(4);
+    if (fill->op != GGML_OP_FILL || concat->op != GGML_OP_CONCAT || sr1->op != GGML_OP_SET_ROWS || gr->op != GGML_OP_GET_ROWS ||
+            cont->op != GGML_OP_CONT) {
+        return false;
+    }
+    int j = 5;
+    const ggml_tensor * prev = cont;
+    while (j < n && N(j)->op == GGML_OP_ADD) {
+        if (N(j)->src[0] != prev) {
+            return false;
+        }
+        prev = N(j++);
+    }
+    const int kpool = j - 4;   // CONT + (kpool - 1) ADDs
+    if (n != j + 5 || kpool < 2) {
+        return false;
+    }
+    const ggml_tensor * sc = N(j), * rms = N(j + 1), * mul = N(j + 2), * rope = N(j + 3), * sr2 = N(j + 4);
+    if (sc->op != GGML_OP_SCALE || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE ||
+            sr2->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    const int64_t D = 128;
+    const ggml_tensor * kraw  = concat->src[0];
+    const ggml_tensor * cache = ggml_cuda_view_base(sr1);
+    // CONCAT(k_raw [D, T], FILL [D, T]) along dim 0
+    if (concat->src[1] != fill || ggml_get_op_params_i32(concat, 0) != 0 || kraw->type != GGML_TYPE_F32 || kraw->ne[0] != D ||
+            kraw->nb[0] != sizeof(float) || kraw->ne[2] != 1 || kraw->ne[3] != 1 || fill->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(fill, kraw) || kraw->ne[1] < 1 || kraw->ne[1] > SHEXP_GATE_MAX_T) {
+        return false;
+    }
+    // SET_ROWS of the concat (as [2D, T]) into f16 cache rows
+    const ggml_tensor * s1src = sr1->src[0];
+    if (sr1->type != GGML_TYPE_F16 || s1src->data != concat->data || s1src->ne[0] != 2*D || s1src->ne[1] != kraw->ne[1] ||
+            ggml_nrows(s1src) != kraw->ne[1] || sr1->ne[0] != 2*D || sr1->nb[0] != sizeof(half) ||
+            (sr1->src[1]->type != GGML_TYPE_I64 && sr1->src[1]->type != GGML_TYPE_I32) ||
+            ggml_nelements(sr1->src[1]) != kraw->ne[1]) {
+        return false;
+    }
+    // GET_ROWS (f16 -> f32) of the raw half of the same cache, kpool*n_new I32 indices
+    const ggml_tensor * gsrc = gr->src[0];
+    const int64_t n_new = ggml_nelements(gr->src[1]) / kpool;
+    if (gr->type != GGML_TYPE_F32 || gsrc->type != GGML_TYPE_F16 || ggml_cuda_view_base(gsrc) != cache || gsrc->data != sr1->data ||
+            gsrc->ne[0] != D || gsrc->nb[0] != sizeof(half) || gsrc->nb[1] != sr1->nb[1] || gr->src[1]->type != GGML_TYPE_I32 ||
+            !ggml_is_contiguous(gr->src[1]) || !ggml_is_contiguous(gr) || ggml_nelements(gr->src[1]) != kpool*n_new ||
+            n_new < 1 || n_new > 64) {
+        return false;
+    }
+    // CONT and the ADDs read slice m of gr viewed as [D, kpool, n_new]
+    auto is_slice = [&](const ggml_tensor * v, int mm) {
+        return ggml_cuda_view_base(v) == gr && v->type == GGML_TYPE_F32 && v->ne[0] == D && v->ne[1] == n_new &&
+            v->nb[0] == sizeof(float) && v->nb[1] == (size_t) (D*kpool*sizeof(float)) &&
+            (const char *) v->data == (const char *) gr->data + mm*D*sizeof(float);
+    };
+    if (!is_slice(cont->src[0], 0) || !ggml_is_contiguous(cont)) {
+        return false;
+    }
+    for (int mm = 1; mm < kpool; ++mm) {
+        const ggml_tensor * a = N(4 + mm);
+        if (!is_slice(a->src[1], mm) || !ggml_are_same_shape(a, cont) || !ggml_is_contiguous(a)) {
+            return false;
+        }
+    }
+    const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    if (sc->src[0] != prev || rms->src[0] != sc || (mul->src[0] != rms && mul->src[1] != rms) || w->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w) || ggml_nelements(w) != D || (uintptr_t) w->data % 16 != 0 ||
+            !ggml_is_contiguous(sc) || !ggml_is_contiguous(rms) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+    // ROPE (multi, forward, no freq factors) of mul as [D, 1, n_new] with mrope positions
+    const ggml_tensor * rsrc = rope->src[0];
+    const int mode = ggml_get_op_params_i32(rope, 2);
+    if (rsrc->data != mul->data || rsrc->ne[0] != D || rsrc->ne[1] != 1 || rsrc->ne[2] != n_new || rsrc->ne[3] != 1 ||
+            !ggml_is_contiguous(rsrc) || rope->src[2] != nullptr || !(mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION ||
+            (mode & GGML_ROPE_TYPE_NEOX) || rope->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope) ||
+            rope->src[1]->type != GGML_TYPE_I32 || ggml_nelements(rope->src[1]) < 4*n_new) {
+        return false;
+    }
+    // SET_ROWS of the rope result ([D, n_new]) into the pooled half of the same cache
+    const ggml_tensor * s2src = sr2->src[0];
+    if (sr2->type != GGML_TYPE_F16 || ggml_cuda_view_base(sr2) != cache || s2src->data != rope->data || s2src->ne[0] != D ||
+            s2src->ne[1] != n_new || ggml_nrows(s2src) != n_new || sr2->ne[0] != D || sr2->nb[0] != sizeof(half) ||
+            (sr2->src[1]->type != GGML_TYPE_I64 && sr2->src[1]->type != GGML_TYPE_I32) || ggml_nelements(sr2->src[1]) != n_new ||
+            sr2->nb[1] != sr1->nb[1]) {
+        return false;
+    }
+    // the whole node range (views included): the cache writes and the views of tensors from outside are outputs
+    const int first = i, last = idx[n - 1];
+    if (last - first + 1 > 48) {
+        return false;
+    }
+    int     all[48];
+    ggml_op ops[48];
+    int     outs[48];
+    int     n_all = 0, n_out = 0;
+    for (int k = first; k <= last; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        all[n_all] = k;
+        ops[n_all++] = t->op;
+        bool out = k == idx[2] || k == last;
+        if (!out && t->view_src) {
+            bool inside = false;
+            for (int q = first; q < k; ++q) {
+                inside = inside || cgraph->nodes[q] == t->view_src;
+            }
+            out = !inside;
+        }
+        if (out) {
+            outs[n_out++] = k;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, all, n_all, ops, outs, n_out)) {
+        return false;
+    }
+    m = { idx[1], idx[2], idx[3], idx[j], idx[j + 1], idx[j + 2], idx[j + 3], idx[n - 1], kpool };
+    return true;
+}
+
 // GGML_CUDA_FUSE_SHEXP_GATE=0 turns off the fused Qwen4 shared-expert gate (A/B testing)
 static bool shexp_gate_fusion_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_SHEXP_GATE"); return !(e && e[0] == '0'); }();
@@ -3521,6 +3677,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (last > 0) {
             ggml_cuda_op_ctrl_batch(*cuda_ctx, cgraph, i, last);
             return last - i;
+        }
+    }
+
+    if (node->op == GGML_OP_FILL && kpool_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+        qwen4_kpool_match m;
+        if (ggml_cuda_match_qwen4_kpool(cgraph, i, m)) {
+            ggml_cuda_op_qwen4_kpool_update(*cuda_ctx, node, cgraph->nodes[m.cc], cgraph->nodes[m.sr1], cgraph->nodes[m.gr],
+                    cgraph->nodes[m.sc], cgraph->nodes[m.rms], cgraph->nodes[m.mul], cgraph->nodes[m.rope], cgraph->nodes[m.sr2],
+                    m.kpool);
+            return m.sr2 - i;
         }
     }
 
