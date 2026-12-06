@@ -3047,6 +3047,41 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     return !overlap(mul, sc) && !overlap(mul, pre) && !overlap(sc, pre);
 }
 
+// GGML_CUDA_HC_PRE_Q8=0: the hc mix up kernel does not write pre's q8_1 copy for the next matmul
+static bool hc_pre_q8_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_PRE_Q8"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// The first quantized matmul after node `from` that reads all of t (the same memory, contiguous, rows of t->ne[0]) through
+// mul_mat_vec_q's q8_1 input: its src1, or nullptr. Stops at a node that writes t's memory. A slot published for it
+// is only a cache entry: if the matmul takes another path or never comes, nothing reads it.
+static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph, int from, const ggml_tensor * t, int max_scan) {
+    const char * b = (const char *) t->data;
+    const char * e = b + ggml_nbytes(t);
+    for (int k = from + 1; k < cgraph->n_nodes && k <= from + max_scan; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[1]->data == t->data) {
+            const ggml_tensor * s1 = n->src[1];
+            if (!ggml_is_quantized(n->src[0]->type)) {
+                continue;   // an f32/bf16 matmul (the MoE router) reads it as is
+            }
+            if (s1->type == GGML_TYPE_F32 && ggml_is_contiguous(s1) && ggml_nbytes(s1) == ggml_nbytes(t) &&
+                    s1->ne[0] == t->ne[0] && ggml_nrows(s1) <= SHEXP_GATE_MAX_T) {
+                return s1;
+            }
+            return nullptr;
+        }
+        if (!ggml_cuda_is_view_or_noop(n) && n->data != nullptr) {
+            const char * nb = (const char *) n->data;
+            if (nb < e && b < nb + ggml_nbytes(n)) {
+                return nullptr;
+            }
+        }
+    }
+    return nullptr;
+}
+
 // GGML_CUDA_FUSE_SHEXP_GATE=0 turns off the fused Qwen4 shared-expert gate (A/B testing)
 static bool shexp_gate_fusion_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_SHEXP_GATE"); return !(e && e[0] == '0'); }();
@@ -3491,8 +3526,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM && hc_mix_fusion_enabled() &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 && ggml_cuda_match_qwen4_hc_mix(cgraph, i)) {
+        const ggml_tensor * pre = cgraph->nodes[i + 10];
+        const ggml_tensor * mm_src1 = hc_pre_q8_enabled() && ggml_is_contiguous(pre) &&
+                pre->ne[0] % MATRIX_ROW_PADDING == 0 ? ggml_cuda_find_q8_consumer(cgraph, i + 10, pre, 64) : nullptr;
         ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 4], cgraph->nodes[i + 5],
-                cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 10]);
+                cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 10], mm_src1);
         return 10;
     }
 

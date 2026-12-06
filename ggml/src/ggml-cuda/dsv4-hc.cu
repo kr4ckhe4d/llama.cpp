@@ -643,22 +643,27 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     }
 }
 
-static constexpr int HC_MIX_UP_EPW  = HC_MIX_EPB / HC_MIX_WARPS;   // embedding columns per warp
+// the up kernel: 16 warps of 2 embedding columns, so a block holds one q8_1 group (32 columns) of pre
+static constexpr int HC_MIX_UP_THREADS = 512;
+static constexpr int HC_MIX_UP_WARPS   = HC_MIX_UP_THREADS / 32;
+static constexpr int HC_MIX_UP_EPW  = HC_MIX_EPB / HC_MIX_UP_WARPS;   // embedding columns per warp
+static_assert(HC_MIX_EPB == QK8_1 && HC_MIX_UP_EPW == 2, "hc mix up layout");
 static constexpr int HC_MIX_UP_RPW  = HC_MIX_UP_EPW*DSV4_HC;       // rows per warp
 
 template <int T, int NLO>
-static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
+static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
         const float * __restrict__ lo, const int64_t slo1,
         const block_q8_0 * __restrict__ wu, const int64_t swu1,
         const float * __restrict__ xn, const int64_t sxn1,
         float * __restrict__ dst, const int64_t sd1,
-        const int n_embd, const float pre_scale) {
+        const int n_embd, const float pre_scale, block_q8_1 * __restrict__ yq) {
     constexpr int HC = DSV4_HC;
     constexpr int n_lo = NLO;
     constexpr int nb   = NLO / QK8_0;                 // q8_0 blocks per up row
     constexpr int MAXB = (nb + 7) / 8;                // per lane (4 lanes a block, 8 blocks a warp step)
     __shared__ __align__(16) int8_t lq[T][NLO];       // silu of the down rows as q8_1 would hold it
     __shared__ float ld[T][NLO/QK8_0];
+    __shared__ float po[T][HC_MIX_EPB];               // pre for the q8_1 copy
 
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
@@ -667,16 +672,16 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int q    = lane % 4;
-    const int e0   = (blockIdx.x*HC_MIX_WARPS + warp)*HC_MIX_UP_EPW;   // first embedding column of this warp
+    const int e0   = (blockIdx.x*HC_MIX_UP_WARPS + warp)*HC_MIX_UP_EPW;   // first embedding column of this warp
 
     // 0. loads in the order of use (they complete in order): the down rows for silu, the weights, the streams
-    constexpr int LPT = (NLO + HC_MIX_THREADS - 1) / HC_MIX_THREADS;
+    constexpr int LPT = (NLO + HC_MIX_UP_THREADS - 1) / HC_MIX_UP_THREADS;
     float lv[T][LPT];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
 #pragma unroll
         for (int i = 0; i < LPT; ++i) {
-            const int c = tid + i*HC_MIX_THREADS;
+            const int c = tid + i*HC_MIX_UP_THREADS;
             if (c < n_lo) {
                 lv[t][i] = lo[c + t*slo1];
             }
@@ -710,7 +715,7 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
     for (int t = 0; t < T; ++t) {
 #pragma unroll
         for (int i = 0; i < LPT; ++i) {
-            const bool in = tid + i*HC_MIX_THREADS < n_lo;
+            const bool in = tid + i*HC_MIX_UP_THREADS < n_lo;
             const float v = in ? lv[t][i] / (1.0f + expf(-lv[t][i])) : 0.0f;
             lv[t][i]          = v;
             sv[t*LPT + i]     = fabsf(v);
@@ -721,7 +726,7 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
     for (int t = 0; t < T; ++t) {
 #pragma unroll
         for (int i = 0; i < LPT; ++i) {
-            const int c = tid + i*HC_MIX_THREADS;
+            const int c = tid + i*HC_MIX_UP_THREADS;
             if (c < n_lo) {
                 const float amax = sv[t*LPT + i];
                 const float d    = amax / 127.0f;
@@ -780,12 +785,36 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
             sum += xv[ih] / (1.0f + expf(-gv));
         }
         dst[e0 + el + te*sd1] = pre_scale*sum;
+        if (yq != nullptr) {
+            po[te][warp*HC_MIX_UP_EPW + el] = pre_scale*sum;
+        }
+    }
+
+    // 4. the q8_1 copy of this block's 32 columns, as quantize_q8_1 makes it (a value per lane, warp max and sum)
+    if (yq != nullptr) {
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float xi   = po[t][lane];
+                const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+                const float d    = amax / 127.0f;
+                const int8_t q   = amax == 0.0f ? 0 : roundf(xi / d);
+                const int  sum   = warp_reduce_sum<QK8_1, true>((int) q);
+                block_q8_1 * yb  = yq + (int64_t) t*(n_embd/QK8_1) + blockIdx.x;
+                yb->qs[lane] = q;
+                if (lane == 0) {
+                    yb->ds = make_half2(d, d * sum);
+                }
+            }
+        }
     }
 }
 
 template <int T>
 static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre) {
+        const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre,
+        const ggml_tensor * mm_src1) {
     const ggml_tensor * x  = rms->src[0];
     const ggml_tensor * wn = mul->src[1];
     const ggml_tensor * wd = down->src[0];
@@ -800,7 +829,6 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     const float scale  = ggml_get_op_params_f32(sc, 0);
     const float pscale = ggml_get_op_params_f32(pre, 0);
 
-    const dim3 block_dims(HC_MIX_THREADS, 1, 1);
     // 1024 threads, 8 rows (4 warps each) a block: every block reads all of x and gamma, so fewer, bigger blocks
     // cut that L2 traffic (33 blocks: 5.2 / 8.0 us at 1 / 3 tokens cache-warm, against 7.0 / 14.3 with 130 blocks of 256)
     const dim3 grid_down((nrows + HC_MIX_DOWN_ROWS - 1) / HC_MIX_DOWN_ROWS, 1, 1);
@@ -817,23 +845,32 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
             (float *) sc->data, (int64_t) (sc->nb[1]/sizeof(float)),
             eps, scale);
 
+    block_q8_1 * yq = nullptr;
+    if (mm_src1) {
+        // the matmul's input holds pre's values in the same order, [n_embd, tokens], no row padding
+        GGML_ASSERT(mm_src1->ne[0] == n_embd && n_embd % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(pre));
+        const size_t size = (size_t) ggml_nrows(mm_src1) * n_embd/QK8_1 * sizeof(block_q8_1);
+        yq = (block_q8_1 *) ctx.q8_1_cache.reserve(mm_src1, n_embd, size, ctx.stream());
+    }
     const dim3 grid_up(n_embd / HC_MIX_EPB, 1, 1);   // HC_MIX_EPB columns per block
+    const dim3 block_up(HC_MIX_UP_THREADS, 1, 1);
     auto up_kernel = n_lo == 128 ? qwen4_hc_mix_up_pre<T, 128> : n_lo == 256 ? qwen4_hc_mix_up_pre<T, 256> : qwen4_hc_mix_up_pre<T, 512>;
     GGML_ASSERT(n_lo == 128 || n_lo == 256 || n_lo == 512);
-    ggml_cuda_kernel_launch(up_kernel, ggml_cuda_kernel_launch_params(grid_up, block_dims, 0, ctx.stream()),
+    ggml_cuda_kernel_launch(up_kernel, ggml_cuda_kernel_launch_params(grid_up, block_up, 0, ctx.stream()),
             (const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)),
             (const block_q8_0 *) wu->data, (int64_t) (wu->nb[1]/sizeof(block_q8_0)),
             (const float *) mul->data, (int64_t) (mul->nb[2]/sizeof(float)),
             (float *) pre->data, (int64_t) (pre->nb[1]/sizeof(float)),
-            n_embd, pscale);
+            n_embd, pscale, yq);
 }
 
 void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre) {
+        const ggml_tensor * down, ggml_tensor * sc, const ggml_tensor * silu, const ggml_tensor * up, ggml_tensor * pre,
+        const ggml_tensor * mm_src1) {
     switch (rms->src[0]->ne[2]) {
-        case 1: qwen4_hc_mix_launch<1>(ctx, rms, mul, down, sc, silu, up, pre); break;
-        case 2: qwen4_hc_mix_launch<2>(ctx, rms, mul, down, sc, silu, up, pre); break;
-        case 3: qwen4_hc_mix_launch<3>(ctx, rms, mul, down, sc, silu, up, pre); break;
+        case 1: qwen4_hc_mix_launch<1>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
+        case 2: qwen4_hc_mix_launch<2>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
+        case 3: qwen4_hc_mix_launch<3>(ctx, rms, mul, down, sc, silu, up, pre, mm_src1); break;
         default: GGML_ABORT("qwen4 hc mix: unsupported token count");
     }
 }

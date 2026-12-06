@@ -5806,9 +5806,11 @@ struct test_qwen4_hc_mix : public test_case {
     const int64_t   n_embd;
     const int64_t   n_lo;
     const int64_t   n_tokens;
+    const bool      mm;   // pre feeds an f32 matmul (the MoE router) and then a Q8_0 one (the fused kernel writes its q8_1 input)
 
-    test_qwen4_hc_mix(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1)
-        : wtype(wtype), n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_qwen4_hc_mix(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1,
+                      bool mm = false)
+        : wtype(wtype), n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), mm(mm) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5816,7 +5818,7 @@ struct test_qwen4_hc_mix : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(wtype, n_embd, n_lo, n_tokens);
+        return VARS_TO_STR5(wtype, n_embd, n_lo, n_tokens, mm);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5841,6 +5843,16 @@ struct test_qwen4_hc_mix : public test_case {
         ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
         ggml_tensor * mixed  = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
                 ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+
+        if (mm) {
+            ggml_tensor * w_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 8);
+            ggml_tensor * w_q = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 64);
+            ggml_tensor * r   = ggml_mul_mat(ctx, w_r, mixed);
+            ggml_tensor * q   = ggml_mul_mat(ctx, w_q, mixed);
+            ggml_tensor * out = ggml_concat(ctx, r, q, 0);
+            ggml_set_name(out, "out");
+            return out;
+        }
 
         ggml_tensor * post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
         ggml_tensor * out  = ggml_dsv4_hc_post(ctx, mixed, x, post, nullptr);
@@ -14085,6 +14097,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 2));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 3));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 4));
+    for (int64_t t : { 1, 2, 3, 4 }) {   // 4: not fused
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, t, true));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, t, true));
+    }
     for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         test_cases.emplace_back(new test_qwen4_shexp_gate(2048, n_tokens));
     }
