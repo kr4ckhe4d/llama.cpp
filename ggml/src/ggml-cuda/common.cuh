@@ -1824,6 +1824,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    int shared_channel_y = -1;  // mixed-type shared channel (see mul_mat_vec_q): its input channel, -1 = as routed
     int n_extra = 0;
     const void * x_extra[3] = {};
     float * dst_extra[3] = {};

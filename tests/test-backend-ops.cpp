@@ -5617,6 +5617,88 @@ struct test_qwen4_shexp_gate : public test_case {
     }
 };
 
+// Qwen4 MoE block after the router: routed experts (gate/up/SwiGLU/down, weighted sum) and the sigmoid-gated shared
+// expert (CUDA at 1 to 3 tokens on RDNA4 with Q6_K routed and Q8_0 shared weights: the shared expert as a 9th expert)
+struct test_qwen4_moe9 : public test_case {
+    const ggml_type type_routed;
+    const ggml_type type_shared;
+    const int64_t n_embd, n_ff, n_expert, n_used, n_tokens;
+    ggml_tensor * ids = nullptr;
+
+    test_qwen4_moe9(ggml_type type_routed = GGML_TYPE_Q6_K, ggml_type type_shared = GGML_TYPE_Q8_0, int64_t n_embd = 2048,
+            int64_t n_ff = 512, int64_t n_expert = 32, int64_t n_used = 8, int64_t n_tokens = 1)
+        : type_routed(type_routed), type_shared(type_shared), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert),
+          n_used(n_used), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_MOE9";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_routed, type_shared, n_embd, n_ff, n_expert, n_used, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x9E9);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t == ids) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::vector<int32_t> order(n_expert);
+                for (int64_t i = 0; i < n_expert; ++i) {
+                    order[i] = i;
+                }
+                for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                    std::shuffle(order.begin(), order.end(), rng);
+                    for (int64_t e = 0; e < n_used; ++e) {
+                        data[tok*n_used + e] = order[e];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ids                   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
+        ggml_tensor * gate_w  = ggml_new_tensor_3d(ctx, type_routed, n_embd, n_ff, n_expert);
+        ggml_tensor * up_w    = ggml_new_tensor_3d(ctx, type_routed, n_embd, n_ff, n_expert);
+        ggml_tensor * down_w  = ggml_new_tensor_3d(ctx, type_routed, n_ff, n_embd, n_expert);
+        ggml_tensor * sgate_w = ggml_new_tensor_2d(ctx, type_shared, n_embd, n_ff);
+        ggml_tensor * sup_w   = ggml_new_tensor_2d(ctx, type_shared, n_embd, n_ff);
+        ggml_tensor * sdown_w = ggml_new_tensor_2d(ctx, type_shared, n_ff, n_embd);
+        ggml_tensor * ginp_w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(x, "x");
+        ggml_set_name(ids, "ids");
+        ggml_set_name(weights, "weights");
+
+        ggml_tensor * x3   = ggml_reshape_3d(ctx, x, n_embd, 1, n_tokens);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x3, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, up_w, x3, ids);
+        ggml_tensor * down = ggml_mul_mat_id(ctx, down_w, ggml_swiglu_split(ctx, gate, up), ids);  // [n_embd, n_used, n_tokens]
+        ggml_tensor * weighted = ggml_mul(ctx, down, weights);
+        ggml_tensor * moe = nullptr;
+        for (int64_t e = 0; e < n_used; ++e) {
+            ggml_tensor * v = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], e*weighted->nb[1]);
+            moe = e == 0 ? v : ggml_add(ctx, moe, v);
+        }
+        ggml_tensor * sg    = ggml_mul_mat(ctx, sgate_w, x);
+        ggml_tensor * su    = ggml_mul_mat(ctx, sup_w, x);
+        ggml_tensor * shexp = ggml_mul_mat(ctx, sdown_w, ggml_swiglu_split(ctx, sg, su));
+        ggml_tensor * g     = ggml_sigmoid(ctx, ggml_mul_mat(ctx, ginp_w, x));
+        ggml_tensor * out   = ggml_add(ctx, moe, ggml_mul(ctx, shexp, g));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Qwen4 GDN layer inputs: the q and k l2 norms (views of the conv output), and gate = softplus(alpha + dt)*A with
 // beta = sigmoid(b) from the beta_alpha matmul's rows
 struct test_qwen4_gdn_prep : public test_case {
@@ -14316,6 +14398,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_shexp_gate(2048, n_tokens));
     }
     test_cases.emplace_back(new test_qwen4_shexp_gate(2560, 1));
+    for (int64_t t : { 1, 2, 3, 4 }) {   // 4: not fused
+        test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 32, 8, t));
+    }
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 1));
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 32, 4, 1));
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 3));
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, 32, 8, 1));  // same type: not fused
     for (int64_t t : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         for (bool rollback : { false, true }) {
             test_cases.emplace_back(new test_qwen4_gdn_conv(t, false, rollback));

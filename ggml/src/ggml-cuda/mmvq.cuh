@@ -16,3 +16,12 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+// Qwen4 MoE block at 1 to 3 tokens, the shared expert run as a 9th expert in 3 launches: routed + shared gate/up/GLU (their
+// q8_1 copies too), routed + shared down, then the weighted sum of the 8 with the sigmoid-gated shared expert.
+// Bit-identical to the unfused nodes. Supported: RDNA4, routed Q6_K, shared Q8_0 (ggml_cuda_qwen4_moe9_supported).
+bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type routed, ggml_type shared, int64_t n_embd, int64_t n_ff, int n_tokens);
+void ggml_cuda_op_qwen4_moe9(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up_id, const ggml_tensor * gate_w, ggml_glu_op glu_op, const ggml_tensor * down_id,
+        const ggml_tensor * weights, const ggml_tensor * sh_up_w, const ggml_tensor * sh_gate_w, const ggml_tensor * sh_down_w,
+        const ggml_tensor * gate_inp_w, const ggml_tensor * gate_inp_x, ggml_tensor * dst, bool dst_alias);

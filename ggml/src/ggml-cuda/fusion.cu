@@ -3430,6 +3430,127 @@ static bool ggml_cuda_match_qwen4_shexp_gate(const ggml_cgraph * cgraph, int i, 
     return true;
 }
 
+// GGML_CUDA_FUSE_MOE9=0 turns off the Qwen4 MoE block with the shared expert as a 9th expert (A/B testing)
+static bool moe9_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_MOE9"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+struct qwen4_moe9_match {
+    const ggml_tensor * up_id = nullptr, * gate_w = nullptr, * down_id = nullptr, * weights = nullptr;
+    const ggml_tensor * sh_up_w = nullptr, * sh_gate_w = nullptr, * sh_down_w = nullptr, * gate_inp_w = nullptr, * gate_inp_x = nullptr;
+    ggml_tensor * dst = nullptr;
+    ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU;
+    int last = 0;
+    bool alias = false;
+};
+
+// MUL_MAT_ID gate, up, GLU, down; the weighted sum of the experts (MUL, n_used VIEWs, n_used - 1 ADDs); MUL_MAT shared
+// gate, up, GLU, down; the shared-expert gate (MUL_MAT, SIGMOID, MUL, ADD); 1 to 3 tokens
+static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc, qwen4_moe9_match & m) {
+    if (i + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * a = cgraph->nodes[i], * b = cgraph->nodes[i + 1];
+    const ggml_tensor * glu = cgraph->nodes[i + 2], * down = cgraph->nodes[i + 3];
+    if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a)) || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) ||
+            ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0) || ggml_get_src_scale(down, 0)) {
+        return false;
+    }
+    const ggml_tensor * x   = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    const ggml_tensor * uw = up->src[0], * gw = gate->src[0], * dw = down->src[0];
+    if (gate->src[1] != x || gate->src[2] != ids || down->src[1] != glu || down->src[2] != ids ||
+            x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[1] != 1 || x->ne[3] != 1 ||
+            ids->type != GGML_TYPE_I32 || ids->ne[1] != x->ne[2] || ids->ne[0] > 8 ||
+            uw->type != gw->type || uw->type != dw->type || !ggml_are_same_stride(uw, gw) || !ggml_are_same_shape(uw, gw) ||
+            !ggml_is_contiguous(uw) || !ggml_is_contiguous(dw) || uw->ne[3] != 1 || dw->ne[3] != 1 ||
+            dw->ne[0] != uw->ne[1] || dw->ne[1] != uw->ne[0] || dw->ne[2] != uw->ne[2] ||
+            uw->op != GGML_OP_NONE || dw->op != GGML_OP_NONE || gw->op != GGML_OP_NONE ||
+            !ggml_is_contiguous(glu) || !ggml_is_contiguous(down) || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+    const int64_t n_embd = uw->ne[0], n_ff = uw->ne[1];
+    const int64_t T = x->ne[2];
+
+    ggml_cuda_moe_weighted_reduction_match r;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, r) || r.experts != down || r.expert_scale != nullptr ||
+            r.weights->ne[1] != ids->ne[0] || r.weights->ne[2] != T) {
+        return false;
+    }
+    const int j = i + 4 + r.node_count;
+    if (j + 8 > cgraph->n_nodes || j + 8 - i >= 32) {
+        return false;
+    }
+    const ggml_tensor * sa = cgraph->nodes[j], * sb = cgraph->nodes[j + 1];
+    const ggml_tensor * sglu = cgraph->nodes[j + 2], * sdown = cgraph->nodes[j + 3];
+    if (sa->op != GGML_OP_MUL_MAT || sb->op != GGML_OP_MUL_MAT || sglu->op != GGML_OP_GLU || sdown->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * sgate = sglu->src[0];
+    const ggml_tensor * sup   = sglu->src[1];
+    if (!((sgate == sa && sup == sb) || (sgate == sb && sup == sa)) || !ggml_cuda_should_fuse_mul_mat(sup, sgate, sglu) ||
+            ggml_get_src_scale(sup, 0) || ggml_get_src_scale(sgate, 0) || ggml_get_src_scale(sdown, 0) ||
+            ggml_get_glu_op(sglu) != ggml_get_glu_op(glu) ||
+            ggml_get_op_params_f32(sglu, 3) != ggml_get_op_params_f32(glu, 3)) {
+        return false;
+    }
+    const ggml_tensor * sx = sup->src[1];
+    const ggml_tensor * suw = sup->src[0], * sgw = sgate->src[0], * sdw = sdown->src[0];
+    if (sgate->src[1] != sx || sdown->src[1] != sglu || sx->data != x->data || sx->type != GGML_TYPE_F32 ||
+            sx->ne[0] != n_embd || sx->ne[1] != T || !ggml_is_contiguous(sx) ||
+            suw->type != sgw->type || suw->type != sdw->type || !ggml_are_same_shape(suw, sgw) ||
+            !ggml_is_matrix(suw) || !ggml_is_matrix(sdw) || !ggml_is_contiguous(suw) || !ggml_is_contiguous(sgw) ||
+            !ggml_is_contiguous(sdw) || suw->ne[0] != n_embd || suw->ne[1] != n_ff || sdw->ne[0] != n_ff || sdw->ne[1] != n_embd ||
+            suw->op != GGML_OP_NONE || sgw->op != GGML_OP_NONE || sdw->op != GGML_OP_NONE) {
+        return false;
+    }
+    if (!ggml_cuda_qwen4_moe9_supported(cc, uw->type, suw->type, n_embd, n_ff, (int) T)) {
+        return false;
+    }
+
+    const ggml_tensor * shexp = nullptr;
+    const ggml_tensor * moe   = nullptr;
+    if (!ggml_cuda_match_qwen4_shexp_gate(cgraph, j + 4, shexp, moe) || shexp != sdown || moe != r.dst) {
+        return false;
+    }
+    const ggml_tensor * gmm = cgraph->nodes[j + 4];
+    if (gmm->src[1]->data != x->data || gmm->src[0]->ne[0] != n_embd || gmm->src[1]->ne[1] != T) {
+        return false;
+    }
+
+    const int count = j + 8 - i;
+    ggml_op ops[32];
+    for (int k = 0; k < count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int out = j + 7;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &out, 1)) {
+        return false;
+    }
+
+    m.up_id = up; m.gate_w = gw; m.down_id = down; m.weights = r.weights;
+    m.sh_up_w = suw; m.sh_gate_w = sgw; m.sh_down_w = sdw;
+    m.gate_inp_w = gmm->src[0]; m.gate_inp_x = gmm->src[1];
+    m.dst = cgraph->nodes[out];
+    m.glu_op = ggml_get_glu_op(glu);
+    m.last = out;
+    m.alias = ggml_cuda_ranges_overlap(m.dst, m.gate_inp_x) || ggml_cuda_ranges_overlap(m.dst, m.gate_inp_w) ||
+              ggml_cuda_ranges_overlap(m.dst, m.weights);
+    if (m.alias && T > 1) {
+        return false;  // the reduction runs one block per token, which could overwrite another token's inputs
+    }
+    if (getenv("GGML_CUDA_MOE9_DBG")) {
+        GGML_LOG_INFO("moe9: %s matched, %d nodes, alias %d\n", m.dst->name, count, (int) m.alias);
+    }
+    return true;
+}
+
 // GGML_CUDA_FUSE_GDN_PREP=0 turns off the fused Qwen4 GDN input kernels (A/B testing)
 static bool gdn_prep_fusion_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_PREP"); return !(e && e[0] == '0'); }();
@@ -4013,6 +4134,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    if (node->op == GGML_OP_MUL_MAT_ID && moe9_fusion_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 && cuda_ctx->q8_1_cache.counters != nullptr) {
+        qwen4_moe9_match m;
+        if (ggml_cuda_match_qwen4_moe9(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].cc, m)) {
+            ggml_cuda_op_qwen4_moe9(*cuda_ctx, m.up_id, m.gate_w, m.glu_op, m.down_id, m.weights, m.sh_up_w, m.sh_gate_w,
+                    m.sh_down_w, m.gate_inp_w, m.gate_inp_x, m.dst, m.alias);
+            return m.last - i;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
