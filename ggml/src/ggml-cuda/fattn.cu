@@ -311,9 +311,12 @@ static void launch_mask_to_sparse_indices(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t n_queries, const int32_t ncols1, const int32_t n_kv_max,
         const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
-                                             flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+    // 2 and 4 queries: the RDNA4 sparse MMA tiles of short verify passes (Qwen4 QSA)
+    const bool oob = n_queries % ncols1 != 0;
+    const auto kernel = ncols1 == 1 ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
+                        ncols1 == 2 ? (oob ? flash_attn_mask_to_sparse_indices<2, true, aligned, nthreads> : flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads>) :
+                        ncols1 == 4 ? (oob ? flash_attn_mask_to_sparse_indices<4, true, aligned, nthreads> : flash_attn_mask_to_sparse_indices<4, false, aligned, nthreads>) :
+                                      (oob ? flash_attn_mask_to_sparse_indices<8, true, aligned, nthreads> : flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>);
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
@@ -345,7 +348,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
 
     if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
         launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
@@ -472,6 +475,21 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
+
+    // RDNA4 (WMMA, 16+ columns a tile): head size 256 only so far (Qwen4's QSA layers in 2-8 token passes); a tile of
+    // ncols1 queries gathers the union of their positions, up to ncols1*n_kv_max. GGML_CUDA_FA_SPARSE_RDNA=0 turns it off
+    if (GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc)) {
+        static const bool rdna_on = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA"); return !(e && e[0] == '0'); }();
+        static const int64_t f = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA_MMA_F"); return e ? atoll(e) : (int64_t) 2; }();
+        return rdna_on && ncols1*ncols2 >= 16 && Q->ne[0] == 256 && V->ne[0] == 256 && dst->src[5] == nullptr &&
+            mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+            mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+            K->ne[1] >= std::max<int64_t>(16384, f*ncols1*n_kv_max);
+    }
+    // the 2- and 4-query sparse tiles are only tuned for RDNA4 so far
+    if (ncols1 == 2 || ncols1 == 4) {
+        return false;
+    }
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
