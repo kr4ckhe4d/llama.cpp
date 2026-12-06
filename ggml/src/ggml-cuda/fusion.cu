@@ -3127,6 +3127,94 @@ static bool ggml_cuda_match_qwen4_shexp_gate(const ggml_cgraph * cgraph, int i, 
     return true;
 }
 
+// GGML_CUDA_FUSE_GDN_PREP=0 turns off the fused Qwen4 GDN input kernels (A/B testing)
+static bool gdn_prep_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_PREP"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// qwen4exp q and k l2 norms, nodes i..i+4: RMS_NORM(q view) SCALE VIEW(k) RMS_NORM SCALE, both on 128-wide rows that
+// rms_norm_f32 would take on its float4 path (16-byte aligned rows and output)
+static bool ggml_cuda_match_qwen4_qk_l2norm(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE };
+    if (i + 5 > cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = 0; k < 5; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return false;
+        }
+    }
+    const ggml_tensor * qn = cgraph->nodes[i + 0];
+    const ggml_tensor * qs = cgraph->nodes[i + 1];
+    const ggml_tensor * kv = cgraph->nodes[i + 2];
+    const ggml_tensor * kn = cgraph->nodes[i + 3];
+    const ggml_tensor * ks = cgraph->nodes[i + 4];
+    if (qs->src[0] != qn || kn->src[0] != kv || ks->src[0] != kn ||
+            ggml_get_op_params_f32(qs, 1) != 0.0f || ggml_get_op_params_f32(ks, 1) != 0.0f) {
+        return false;
+    }
+    for (const ggml_tensor * n : { qn, kn }) {
+        const ggml_tensor * x = n->src[0];
+        const ggml_tensor * o = n == qn ? qs : ks;
+        if (x->type != GGML_TYPE_F32 || n->type != GGML_TYPE_F32 || o->type != GGML_TYPE_F32 ||
+                x->ne[0] != 128 || x->nb[0] != sizeof(float) || !ggml_cuda_is_aligned(x, 16) ||
+                (uintptr_t) o->data % 16 != 0 || !ggml_is_contiguous(o) || !ggml_are_same_shape(x, o) ||
+                x->ne[2]*x->ne[3] > SHEXP_GATE_MAX_T || ggml_cuda_ranges_overlap(o, x)) {
+            return false;
+        }
+    }
+    if (ggml_cuda_ranges_overlap(qs, kv) || ggml_cuda_ranges_overlap(ks, qn->src[0])) {
+        return false;
+    }
+    return ggml_can_fuse_subgraph(cgraph, i, 5, ops, (const int[]) { i + 1, i + 2, i + 4 }, 3);
+}
+
+// qwen4exp GDN gate and beta, nodes i..i+5: ADD(alpha, dt) UNARY(SOFTPLUS) MUL(., A) RESHAPE VIEW(beta) UNARY(SIGMOID)
+static bool ggml_cuda_match_qwen4_gdn_gate_beta(const ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (i + 6 > cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = 0; k < 6; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return false;
+        }
+    }
+    const ggml_tensor * add = cgraph->nodes[i + 0];
+    const ggml_tensor * sp  = cgraph->nodes[i + 1];
+    const ggml_tensor * mul = cgraph->nodes[i + 2];
+    const ggml_tensor * rs  = cgraph->nodes[i + 3];
+    const ggml_tensor * bv  = cgraph->nodes[i + 4];
+    const ggml_tensor * sg  = cgraph->nodes[i + 5];
+    if (ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
+            sp->src[0] != add || rs->src[0] != mul || sg->src[0] != bv || (mul->src[0] != sp && mul->src[1] != sp)) {
+        return false;
+    }
+    const ggml_tensor * dt    = add->src[1]->op == GGML_OP_NONE ? add->src[1] : add->src[0];
+    const ggml_tensor * alpha = dt == add->src[1] ? add->src[0] : add->src[1];
+    const ggml_tensor * A     = mul->src[0] == sp ? mul->src[1] : mul->src[0];
+    const int64_t H = alpha->ne[0], T = alpha->ne[1];
+    auto is_vec = [&](const ggml_tensor * t) {
+        return t->op == GGML_OP_NONE && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == H &&
+            ggml_nelements(t) == H;
+    };
+    if (alpha->op == GGML_OP_NONE || !is_vec(dt) || !is_vec(A) || alpha->type != GGML_TYPE_F32 ||
+            alpha->nb[0] != sizeof(float) || alpha->ne[2] != 1 || alpha->ne[3] != 1 || T < 1 || T > SHEXP_GATE_MAX_T ||
+            add->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(add, alpha) || !ggml_are_same_shape(mul, alpha) || !ggml_is_contiguous(mul) ||
+            bv->type != GGML_TYPE_F32 || bv->ne[0] != 1 || bv->ne[1] != H || bv->ne[2] != T || bv->ne[3] != 1 ||
+            !ggml_are_same_shape(sg, bv) || !ggml_is_contiguous(sg)) {
+        return false;
+    }
+    for (const ggml_tensor * o : { mul, sg }) {
+        if (ggml_cuda_ranges_overlap(o, alpha) || ggml_cuda_ranges_overlap(o, bv)) {
+            return false;
+        }
+    }
+    return ggml_can_fuse_subgraph(cgraph, i, 6, ops, (const int[]) { i + 2, i + 3, i + 4, i + 5 }, 4);
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -3151,6 +3239,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (ggml_cuda_match_qwen4_shexp_gate(cgraph, i, shexp, moe)) {
             ggml_cuda_op_qwen4_shexp_gate_add(*cuda_ctx, node, shexp, moe, cgraph->nodes[i + 3]);
             return 3;
+        }
+    }
+
+    if (gdn_prep_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+        if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_qwen4_qk_l2norm(cgraph, i)) {
+            ggml_cuda_op_qwen4_qk_l2norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 4]);
+            return 4;
+        }
+        if (node->op == GGML_OP_ADD && ggml_cuda_match_qwen4_gdn_gate_beta(cgraph, i)) {
+            ggml_cuda_op_qwen4_gdn_gate_beta(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 2],
+                    cgraph->nodes[i + 4], cgraph->nodes[i + 5]);
+            return 5;
         }
     }
 

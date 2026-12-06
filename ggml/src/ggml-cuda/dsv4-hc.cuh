@@ -21,6 +21,14 @@ void ggml_cuda_op_qwen4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tenso
 static constexpr int SHEXP_GATE_MAX_T = 8;
 void ggml_cuda_op_qwen4_shexp_gate_add(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * shexp,
         const ggml_tensor * moe, ggml_tensor * dst);
+
+// Qwen4 GDN layer inputs (see dsv4-hc.cu), each bit-identical to the separate kernels:
+// the q and k l2 norms (RMS_NORM -> SCALE twice, 128-wide heads) as one launch
+void ggml_cuda_op_qwen4_qk_l2norm(ggml_backend_cuda_context & ctx, const ggml_tensor * qn, ggml_tensor * qs,
+        const ggml_tensor * kn, ggml_tensor * ks);
+// gate = softplus(alpha + dt)*A and beta = sigmoid(beta_raw) as one launch
+void ggml_cuda_op_qwen4_gdn_gate_beta(ggml_backend_cuda_context & ctx, const ggml_tensor * add, const ggml_tensor * mul,
+        ggml_tensor * gate, const ggml_tensor * beta_view, ggml_tensor * beta);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);

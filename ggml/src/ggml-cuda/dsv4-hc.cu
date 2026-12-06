@@ -905,3 +905,106 @@ void ggml_cuda_op_qwen4_shexp_gate_add(ggml_backend_cuda_context & ctx, const gg
             (const float *) moe->data, (int64_t) (moe->nb[1]/sizeof(float)),
             (float *) dst->data, (int64_t) (dst->nb[1]/sizeof(float)), n);
 }
+
+// ---- Qwen4 GDN layer inputs ----
+// q and k l2 norms: build_gdn_l2_norm is SCALE(RMS_NORM(x, eps/n), 1/sqrt(n)), which runs as rms_norm_f32<float, 32, 1,
+// vec, ..., do_scale> for 128-wide aligned rows: a 32-thread block per row, a float4 per thread. One launch here for
+// both, the same arithmetic per row.
+static constexpr int QK_NORM_COLS = 128;
+
+static __global__ void __launch_bounds__(32) qwen4_qk_l2norm(
+        const float * q, const int64_t qs1, const int64_t qs2, const int64_t qs3, const int qn1, const int qn2, float * qd,
+        const float * k, const int64_t ks1, const int64_t ks2, const int64_t ks3, const int kn1, const int kn2, float * kd,
+        const int nq, const float q_eps, const float q_scale, const float k_eps, const float k_scale) {
+    __shared__ float s_sum[32];
+    ggml_cuda_pdl_lc();
+
+    int r = blockIdx.x;
+    const bool is_q = r < nq;
+    if (!is_q) {
+        r -= nq;
+    }
+    const int n1 = is_q ? qn1 : kn1;
+    const int n2 = is_q ? qn2 : kn2;
+    const int i1 = r % n1;
+    const int i2 = (r / n1) % n2;
+    const int i3 = r / (n1*n2);
+    const float * xc   = is_q ? q + i3*qs3 + i2*qs2 + i1*qs1 : k + i3*ks3 + i2*ks2 + i1*ks1;
+    float       * dstc = (is_q ? qd : kd) + (int64_t) r*QK_NORM_COLS;
+    const float eps       = is_q ? q_eps   : k_eps;
+    const float scale_out = is_q ? q_scale : k_scale;
+    const int   ncols     = QK_NORM_COLS;
+    const int   tid       = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 xs = ((const float4 *) xc)[tid];
+    float tmp = 0.0f;
+    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    float4 rr = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+    rr.x *= scale_out;
+    rr.y *= scale_out;
+    rr.z *= scale_out;
+    rr.w *= scale_out;
+    ((float4 *) dstc)[tid] = rr;
+}
+
+void ggml_cuda_op_qwen4_qk_l2norm(ggml_backend_cuda_context & ctx, const ggml_tensor * qn, ggml_tensor * qs,
+        const ggml_tensor * kn, ggml_tensor * ks) {
+    const ggml_tensor * q = qn->src[0];
+    const ggml_tensor * k = kn->src[0];
+    GGML_ASSERT(q->ne[0] == QK_NORM_COLS && k->ne[0] == QK_NORM_COLS);
+    float q_eps, k_eps, q_scale, k_scale;
+    memcpy(&q_eps,   qn->op_params, sizeof(float));
+    memcpy(&k_eps,   kn->op_params, sizeof(float));
+    memcpy(&q_scale, qs->op_params, sizeof(float));
+    memcpy(&k_scale, ks->op_params, sizeof(float));
+    const int nq = (int) (q->ne[1]*q->ne[2]*q->ne[3]);
+    const int nk = (int) (k->ne[1]*k->ne[2]*k->ne[3]);
+    const int64_t ts = sizeof(float);
+    ggml_cuda_kernel_launch(qwen4_qk_l2norm, ggml_cuda_kernel_launch_params(dim3(nq + nk, 1, 1), dim3(32, 1, 1), 0, ctx.stream()),
+            (const float *) q->data, (int64_t) (q->nb[1]/ts), (int64_t) (q->nb[2]/ts), (int64_t) (q->nb[3]/ts),
+            (int) q->ne[1], (int) q->ne[2], (float *) qs->data,
+            (const float *) k->data, (int64_t) (k->nb[1]/ts), (int64_t) (k->nb[2]/ts), (int64_t) (k->nb[3]/ts),
+            (int) k->ne[1], (int) k->ne[2], (float *) ks->data,
+            nq, q_eps, q_scale, k_eps, k_scale);
+}
+
+// gate[h, t] = softplus(alpha[h, t] + dt[h])*A[h] (the add, then unary_gated softplus*A) and beta[h, t] = sigmoid(b[h, t])
+static __device__ __forceinline__ float qwen4_softplus(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));   // unary.cu op_softplus
+}
+
+static __global__ void __launch_bounds__(256) qwen4_gdn_gate_beta(
+        const float * alpha, const int64_t sa1, const float * dt, const float * A,
+        const float * braw, const int64_t sb1, const int64_t sb2,
+        float * gate, const int64_t sg1, float * beta, const int64_t sbd1, const int64_t sbd2, const int H, const int T) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    for (int i = threadIdx.x; i < H*T; i += blockDim.x) {
+        const int h = i % H;
+        const int t = i / H;
+        const float biased = alpha[h + t*sa1] + dt[h];
+        gate[h + t*sg1] = qwen4_softplus(biased) * A[h];
+        const float b = braw[h*sb1 + t*sb2];
+        beta[h*sbd1 + t*sbd2] = 1.0f / (1.0f + expf(-b));   // unary.cu op_sigmoid
+    }
+}
+
+void ggml_cuda_op_qwen4_gdn_gate_beta(ggml_backend_cuda_context & ctx, const ggml_tensor * add, const ggml_tensor * mul,
+        ggml_tensor * gate, const ggml_tensor * beta_view, ggml_tensor * beta) {
+    const ggml_tensor * alpha = add->src[0]->op == GGML_OP_NONE ? add->src[1] : add->src[0];
+    const ggml_tensor * dt    = add->src[0] == alpha ? add->src[1] : add->src[0];
+    const ggml_tensor * A     = mul->src[0]->op == GGML_OP_NONE ? mul->src[0] : mul->src[1];
+    const int H = (int) alpha->ne[0];
+    const int T = (int) alpha->ne[1];
+    const int64_t ts = sizeof(float);
+    ggml_cuda_kernel_launch(qwen4_gdn_gate_beta, ggml_cuda_kernel_launch_params(dim3(1, 1, 1), dim3(256, 1, 1), 0, ctx.stream()),
+            (const float *) alpha->data, (int64_t) (alpha->nb[1]/ts), (const float *) dt->data, (const float *) A->data,
+            (const float *) beta_view->data, (int64_t) (beta_view->nb[1]/ts), (int64_t) (beta_view->nb[2]/ts),
+            (float *) gate->data, (int64_t) (gate->nb[1]/ts),
+            (float *) beta->data, (int64_t) (beta->nb[1]/ts), (int64_t) (beta->nb[2]/ts), H, T);
+}

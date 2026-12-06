@@ -5617,6 +5617,54 @@ struct test_qwen4_shexp_gate : public test_case {
     }
 };
 
+// Qwen4 GDN layer inputs: the q and k l2 norms (views of the conv output), and gate = softplus(alpha + dt)*A with
+// beta = sigmoid(b) from the beta_alpha matmul's rows
+struct test_qwen4_gdn_prep : public test_case {
+    const int64_t n_tokens;
+    const bool    norms;   // true: the q/k norms, false: gate and beta
+
+    test_qwen4_gdn_prep(int64_t n_tokens = 1, bool norms = true) : n_tokens(n_tokens), norms(norms) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_GDN_PREP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_tokens, norms);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (norms) {
+            const int64_t d = 128, hk = 16, hv = 32, ch = d*(2*hk + hv);
+            ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, n_tokens);
+            ggml_set_name(c, "conv_out");
+            ggml_tensor * q = ggml_view_3d(ctx, c, d, hk, n_tokens, d*sizeof(float), c->nb[1], 0);
+            ggml_tensor * k = ggml_view_3d(ctx, c, d, hk, n_tokens, d*sizeof(float), c->nb[1], d*hk*sizeof(float));
+            const float eps = 1e-6f;
+            ggml_tensor * qn = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps/d), 1.0f/sqrtf((float) d));
+            ggml_tensor * kn = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps/d), 1.0f/sqrtf((float) d));
+            ggml_tensor * out = ggml_add(ctx, qn, kn);
+            ggml_set_name(out, "out");
+            return out;
+        }
+        const int64_t H = 32;
+        ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, n_tokens);
+        ggml_set_name(ba, "beta_alpha");
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * A  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * alpha = ggml_view_2d(ctx, ba, H, n_tokens, ba->nb[1], H*sizeof(float));
+        ggml_tensor * beta  = ggml_view_3d(ctx, ba, 1, H, n_tokens, sizeof(float), ba->nb[1], 0);
+        ggml_tensor * gate  = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), A);
+        gate = ggml_reshape_3d(ctx, gate, 1, H, n_tokens);
+        ggml_tensor * out = ggml_add(ctx, gate, ggml_sigmoid(ctx, beta));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_qwen4_hc_mix : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -13905,6 +13953,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_shexp_gate(2048, n_tokens));
     }
     test_cases.emplace_back(new test_qwen4_shexp_gate(2560, 1));
+    for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
+        test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, true));
+        test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
