@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -1007,4 +1008,133 @@ void ggml_cuda_op_qwen4_gdn_gate_beta(ggml_backend_cuda_context & ctx, const ggm
             (const float *) beta_view->data, (int64_t) (beta_view->nb[1]/ts), (int64_t) (beta_view->nb[2]/ts),
             (float *) gate->data, (int64_t) (gate->nb[1]/ts),
             (float *) beta->data, (int64_t) (beta->nb[1]/ts), (int64_t) (beta->nb[2]/ts), H, T);
+}
+
+// ---- Qwen4 GDN convolution step + q/k l2 norms ----
+// A block per 128 channels (one head). Each thread holds its channel's window (3 columns of history, then the n_t new
+// columns), computes the convolution and silu as ssm_conv_f32<true, 128, 4> does, and writes the columns of the window
+// the state keeps. In the q and k heads the warps then normalize one token each, as rms_norm_f32 (32 threads, float4)
+// does. Two layouts: the window as [3 + T, C] (decode: the state keeps the last 3 columns) or as [C, 3 + T] (rollback
+// for drafts: the state keeps the whole window), given by the strides. In the rollback form the history columns are
+// read from the cache through their indices (cols), as the GET_ROWS before the concat does.
+static constexpr int GDN_CONV_W   = 4;
+static constexpr int GDN_CONV_WIN = GDN_CONV_W - 1 + SHEXP_GATE_MAX_T;
+
+static __global__ void __launch_bounds__(QK_NORM_COLS) qwen4_gdn_conv_qk(
+        const float * past, const int64_t ps_c, const int64_t ps_k, const int32_t * cols,
+        const char * x, const int64_t xs_c, const int64_t xs_t,
+        const float * w, const int64_t w_s1, float * state, const int64_t st_c, const int64_t st_k, const int keep_first,
+        float * y, const int64_t y_s1, float * qd, float * kd, const int hq, const int hk,
+        const float q_eps, const float q_scale, const float k_eps, const float k_scale, const int n_t) {
+    __shared__ float sm[SHEXP_GATE_MAX_T][QK_NORM_COLS];
+    ggml_cuda_pdl_lc();
+
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int c   = h*QK_NORM_COLS + tid;
+    const int n_w = GDN_CONV_W - 1 + n_t;
+
+    float wr[GDN_CONV_W];
+    float win[GDN_CONV_WIN];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int j = 0; j < GDN_CONV_W; j++) {
+        wr[j] = w[c*w_s1 + j];
+    }
+    // the whole window is read before anything is written (the state may be updated in place)
+#pragma unroll
+    for (int k = 0; k < GDN_CONV_WIN; ++k) {
+        if (k < GDN_CONV_W - 1) {
+            win[k] = past[c*ps_c + (cols ? (int64_t) cols[k] : k)*ps_k];
+        } else if (k < n_w) {
+            win[k] = *(const float *) (x + c*xs_c + (k - (GDN_CONV_W - 1))*xs_t);
+        } else {
+            win[k] = 0.0f;
+        }
+    }
+    const float b = 0.0f;   // no conv bias; ssm_conv_f32 adds it all the same
+
+#pragma unroll
+    for (int i = 0; i < SHEXP_GATE_MAX_T; i++) {
+        if (i < n_t) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (int j = 0; j < GDN_CONV_W; j++) {
+                sumf += win[i + j] * wr[j];
+            }
+            sumf += b;
+            const float yv = ggml_cuda_op_silu_single(sumf);
+            y[i*y_s1 + c] = yv;
+            sm[i][tid] = yv;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < GDN_CONV_WIN; ++k) {
+        if (k >= keep_first && k < n_w) {
+            state[c*st_c + (k - keep_first)*st_k] = win[k];
+        }
+    }
+    if (h >= hq + hk) {
+        return;
+    }
+    __syncthreads();
+
+    const bool  is_q      = h < hq;
+    const float eps       = is_q ? q_eps   : k_eps;
+    const float scale_out = is_q ? q_scale : k_scale;
+    const int   lane      = tid % 32;
+    for (int i = tid / 32; i < n_t; i += QK_NORM_COLS / 32) {
+        const float4 xs = make_float4(sm[i][4*lane + 0], sm[i][4*lane + 1], sm[i][4*lane + 2], sm[i][4*lane + 3]);
+        const int ncols = QK_NORM_COLS;
+        float tmp = 0.0f;
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+        tmp = block_reduce<block_reduce_method::SUM, 32>(tmp, (float *) nullptr);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        float4 rr = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+        rr.x *= scale_out;
+        rr.y *= scale_out;
+        rr.z *= scale_out;
+        rr.w *= scale_out;
+        float * dst = is_q ? qd + ((int64_t) i*hq + h)*QK_NORM_COLS : kd + ((int64_t) i*hk + (h - hq))*QK_NORM_COLS;
+        ((float4 *) dst)[lane] = rr;
+    }
+}
+
+void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * cpy,
+        const ggml_tensor * conv, ggml_tensor * silu, const ggml_tensor * qn, ggml_tensor * qs,
+        const ggml_tensor * kn, ggml_tensor * ks) {
+    const int     dim  = ggml_get_op_params_i32(concat, 0);
+    // [3, C] or [C, 3]; or GET_ROWS(cache [C, H], cols [3]), read from the cache directly
+    const bool    idx  = ggml_cuda_qwen4_gdn_conv_indexed(concat);
+    const ggml_tensor * past = idx ? concat->src[0]->src[0] : concat->src[0];
+    const int32_t * cols = idx ? (const int32_t *) concat->src[0]->src[1]->data : nullptr;
+    const ggml_tensor * x    = concat->src[1];   // [T, C] or [C, T]
+    const ggml_tensor * w    = conv->src[1];     // [4, C]
+    const ggml_tensor * kept = cpy->src[0];      // the columns of the window the state keeps
+    const ggml_tensor * st   = cpy->src[1];
+    const int C   = (int) w->ne[1];
+    const int n_t = (int) conv->ne[1];
+    const int64_t ts = sizeof(float);
+    // the first kept column, and the state's strides per channel and per column (it is written in kept's element order)
+    const int64_t off   = (const char *) kept->data - (const char *) concat->data;
+    const int     first = (int) (dim == 0 ? off / ts : off / concat->nb[1]);
+    const int64_t n_k   = dim == 0 ? kept->ne[0] : kept->ne[1];
+    const int64_t st_c  = dim == 0 ? n_k : 1;
+    const int64_t st_k  = dim == 0 ? 1 : C;
+    float q_eps, k_eps, q_scale, k_scale;
+    memcpy(&q_eps,   qn->op_params, sizeof(float));
+    memcpy(&k_eps,   kn->op_params, sizeof(float));
+    memcpy(&q_scale, qs->op_params, sizeof(float));
+    memcpy(&k_scale, ks->op_params, sizeof(float));
+    const int hq = (int) qn->src[0]->ne[1];
+    const int hk = (int) kn->src[0]->ne[1];
+    GGML_ASSERT(C % QK_NORM_COLS == 0 && w->ne[0] == GDN_CONV_W && n_t >= 1 && n_t <= SHEXP_GATE_MAX_T);
+    ggml_cuda_kernel_launch(qwen4_gdn_conv_qk,
+            ggml_cuda_kernel_launch_params(dim3(C / QK_NORM_COLS, 1, 1), dim3(QK_NORM_COLS, 1, 1), 0, ctx.stream()),
+            (const float *) past->data, (int64_t) (past->nb[dim == 0 ? 1 : 0]/ts), (int64_t) (past->nb[dim == 0 ? 0 : 1]/ts), cols,
+            (const char *) x->data, (int64_t) x->nb[dim == 0 ? 1 : 0], (int64_t) x->nb[dim == 0 ? 0 : 1],
+            (const float *) w->data, (int64_t) (w->nb[1]/ts), (float *) st->data, st_c, st_k, first,
+            (float *) silu->data, (int64_t) (silu->nb[1]/ts), (float *) qs->data, (float *) ks->data, hq, hk,
+            q_eps, q_scale, k_eps, k_scale, n_t);
 }

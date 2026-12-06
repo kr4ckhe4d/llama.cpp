@@ -29,6 +29,20 @@ void ggml_cuda_op_qwen4_qk_l2norm(ggml_backend_cuda_context & ctx, const ggml_te
 // gate = softplus(alpha + dt)*A and beta = sigmoid(beta_raw) as one launch
 void ggml_cuda_op_qwen4_gdn_gate_beta(ggml_backend_cuda_context & ctx, const ggml_tensor * add, const ggml_tensor * mul,
         ggml_tensor * gate, const ggml_tensor * beta_view, ggml_tensor * beta);
+// the rollback form's history: GET_ROWS(cache [C, H] contiguous, cols [3] I32) as the concat's first operand (dim 1)
+static inline bool ggml_cuda_qwen4_gdn_conv_indexed(const ggml_tensor * concat) {
+    const ggml_tensor * g = concat->src[0];
+    return ggml_get_op_params_i32(concat, 0) == 1 && g->op == GGML_OP_GET_ROWS && g->src[0]->type == GGML_TYPE_F32 &&
+        g->src[1]->type == GGML_TYPE_I32 && g->src[1]->ne[0] == 3 && ggml_nelements(g->src[1]) == 3 &&
+        g->src[1]->nb[0] == sizeof(int32_t) && g->src[0]->ne[0] == g->ne[0] && g->src[0]->nb[0] == sizeof(float) &&
+        g->src[0]->nb[1] == g->src[0]->ne[0]*sizeof(float) && g->src[0]->ne[2] == 1 && g->src[0]->ne[3] == 1;
+}
+
+// the GDN short convolution with its state (CONCAT, CPY of the state, SSM_CONV + SILU) and the q and k l2 norms of
+// its output as one kernel, bit-identical to the separate ones
+void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * cpy,
+        const ggml_tensor * conv, ggml_tensor * silu, const ggml_tensor * qn, ggml_tensor * qs,
+        const ggml_tensor * kn, ggml_tensor * ks);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);

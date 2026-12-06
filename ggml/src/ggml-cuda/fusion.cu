@@ -3133,6 +3133,12 @@ static bool gdn_prep_fusion_enabled() {
     return on;
 }
 
+// GGML_CUDA_FUSE_GDN_CONV=0 turns off only the convolution step fusion (the norms then run as their own fusion)
+static bool gdn_conv_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 // qwen4exp q and k l2 norms, nodes i..i+4: RMS_NORM(q view) SCALE VIEW(k) RMS_NORM SCALE, both on 128-wide rows that
 // rms_norm_f32 would take on its float4 path (16-byte aligned rows and output)
 static bool ggml_cuda_match_qwen4_qk_l2norm(const ggml_cgraph * cgraph, int i) {
@@ -3215,6 +3221,185 @@ static bool ggml_cuda_match_qwen4_gdn_gate_beta(const ggml_cgraph * cgraph, int 
     return ggml_can_fuse_subgraph(cgraph, i, 6, ops, (const int[]) { i + 2, i + 3, i + 4, i + 5 }, 4);
 }
 
+// qwen4exp GDN convolution step and the q/k l2 norms. Two forms:
+//   decode:   CONCAT(state [3, C], x^T [T, C], dim 0)  VIEW(last 3 columns) .. CPY(into the state)  ..  SSM_CONV(concat)
+//   rollback: CONCAT(history [C, 3], x [C, T], dim 1)  VIEW(whole window) .. CPY(into the state)  ..
+//             TRANSPOSE CONT  SSM_CONV(cont)
+// each followed by UNARY(SILU) and VIEW(q) RMS_NORM SCALE VIEW(k) RMS_NORM SCALE on 128-wide heads at the start of the
+// silu output. The nodes between the CPY and the convolution's input (the other recurrent states' copies) run first.
+struct qwen4_gdn_conv_match {
+    int cpy;      // the state update
+    int launch;   // where the fused kernel runs: the SSM_CONV, or the CONT before it
+    int conv;     // SSM_CONV; the pattern ends at conv + 7
+};
+
+static bool ggml_cuda_match_qwen4_gdn_conv_qk(const ggml_cgraph * cgraph, int i, qwen4_gdn_conv_match & m) {
+    const ggml_tensor * concat = cgraph->nodes[i];
+    if (concat->op != GGML_OP_CONCAT || concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) ||
+            concat->ne[2] != 1 || concat->ne[3] != 1) {
+        return false;
+    }
+    const int dim = ggml_get_op_params_i32(concat, 0);
+    if (dim != 0 && dim != 1) {
+        return false;
+    }
+    const ggml_tensor * past = concat->src[0];
+    const ggml_tensor * x    = concat->src[1];
+    const int64_t C = concat->ne[1 - dim];
+    const int64_t T = x->ne[dim];
+    if (past->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || past->ne[dim] != 3 || past->ne[1 - dim] != C ||
+            x->ne[1 - dim] != C || T < 1 || T > SHEXP_GATE_MAX_T || concat->ne[dim] != 3 + T ||
+            past->ne[2] != 1 || past->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || C % 128 != 0) {
+        return false;
+    }
+    // the state update: views/reshapes, then CPY(VIEW(concat), state)
+    int cp = i + 1;
+    while (cp < cgraph->n_nodes && cp < i + 6 && cgraph->nodes[cp]->op != GGML_OP_CPY) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[cp])) {
+            return false;
+        }
+        ++cp;
+    }
+    if (cp >= cgraph->n_nodes || cgraph->nodes[cp]->op != GGML_OP_CPY) {
+        return false;
+    }
+    const ggml_tensor * cpy  = cgraph->nodes[cp];
+    const ggml_tensor * kept = cpy->src[0];
+    const ggml_tensor * st   = cpy->src[1];
+    int kept_idx = -1;
+    for (int j = i + 1; j < cp; ++j) {
+        kept_idx = cgraph->nodes[j] == kept ? j : kept_idx;
+    }
+    if (kept_idx < 0 || kept->op != GGML_OP_VIEW || kept->src[0] != concat || kept->type != GGML_TYPE_F32 ||
+            kept->nb[0] != sizeof(float) || kept->nb[1] != concat->nb[1] || kept->ne[2] != 1 || kept->ne[3] != 1 ||
+            st->type != GGML_TYPE_F32 || !ggml_is_contiguous(st) || ggml_nelements(st) != ggml_nelements(kept)) {
+        return false;
+    }
+    // the kept columns are the window's last ones
+    const int64_t off = (const char *) kept->data - (const char *) concat->data;
+    if (dim == 0) {
+        if (kept->ne[1] != C || off % sizeof(float) != 0 || off/(int64_t) sizeof(float) + kept->ne[0] != 3 + T) {
+            return false;
+        }
+    } else {
+        if (kept->ne[0] != C || off % concat->nb[1] != 0 || off/(int64_t) concat->nb[1] + kept->ne[1] != 3 + T) {
+            return false;
+        }
+    }
+    // the history read: the concat operand, or (rollback) the cache the GET_ROWS picks its columns from
+    const bool idx = ggml_cuda_qwen4_gdn_conv_indexed(concat);
+    if (idx) {
+        past = concat->src[0]->src[0];
+    }
+    // the state is updated in place (each thread reads its channel's whole window before writing its channel's state:
+    // safe when every channel's elements stay that channel's) or elsewhere
+    bool same = false;
+    if (dim == 0) {
+        same = st->data == past->data && past->nb[0] == sizeof(float) && past->nb[1] == 3*sizeof(float);
+    } else if (idx) {
+        const int64_t d = (const char *) st->data - (const char *) past->data;
+        same = d >= 0 && d % (C*(int64_t) sizeof(float)) == 0;
+    }
+    if (!same && ggml_cuda_ranges_overlap(st, past)) {
+        return false;
+    }
+    if (ggml_cuda_ranges_overlap(st, x)) {
+        return false;
+    }
+
+    // the convolution: on the concat (decode) or on CONT(TRANSPOSE(concat)) (rollback)
+    int s = cp + 1;
+    while (s < cgraph->n_nodes && s < cp + 64 && cgraph->nodes[s]->op != GGML_OP_SSM_CONV) {
+        ++s;
+    }
+    if (s + 8 > cgraph->n_nodes || cgraph->nodes[s]->op != GGML_OP_SSM_CONV) {
+        return false;
+    }
+    const ggml_tensor * conv = cgraph->nodes[s];
+    int launch = s;
+    if (dim == 0) {
+        if (conv->src[0] != concat) {
+            return false;
+        }
+    } else {
+        const ggml_tensor * cont = cgraph->nodes[s - 1];
+        const ggml_tensor * tr   = cgraph->nodes[s - 2];
+        if (conv->src[0] != cont || cont->op != GGML_OP_CONT || cont->src[0] != tr || tr->op != GGML_OP_TRANSPOSE ||
+                tr->src[0] != concat || s - 2 <= cp) {
+            return false;
+        }
+        launch = s - 1;
+    }
+    const ggml_tensor * silu = cgraph->nodes[s + 1];
+    const ggml_tensor * qv   = cgraph->nodes[s + 2];
+    const ggml_tensor * kv   = cgraph->nodes[s + 5];
+    const ggml_tensor * w    = conv->src[1];
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv ||
+            qv->op != GGML_OP_VIEW || qv->src[0] != silu || kv->op != GGML_OP_VIEW || kv->src[0] != silu ||
+            !ggml_cuda_match_qwen4_qk_l2norm(cgraph, s + 3)) {
+        return false;
+    }
+    const int64_t hq = qv->ne[1], hk = kv->ne[1];
+    if (w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || w->nb[0] != sizeof(float) || w->op != GGML_OP_NONE ||
+            conv->type != GGML_TYPE_F32 || conv->ne[0] != C || conv->ne[1] != T ||
+            silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(silu) || !ggml_are_same_shape(silu, conv) ||
+            hq + hk > C / 128) {
+        return false;
+    }
+    // q and k: heads 0..hq-1 and hq..hq+hk-1 of the silu output, the token stride of silu
+    if (qv->data != silu->data || qv->ne[0] != 128 || qv->nb[1] != 128*sizeof(float) || qv->nb[2] != silu->nb[1] ||
+            qv->ne[2] != T || kv->ne[0] != 128 || kv->nb[1] != 128*sizeof(float) || kv->nb[2] != silu->nb[1] || kv->ne[2] != T ||
+            (const char *) kv->data != (const char *) silu->data + hq*128*sizeof(float)) {
+        return false;
+    }
+    for (const ggml_tensor * o : { (const ggml_tensor *) cgraph->nodes[s + 4], (const ggml_tensor *) cgraph->nodes[s + 7], silu }) {
+        if (ggml_cuda_ranges_overlap(o, x) || ggml_cuda_ranges_overlap(o, past) || ggml_cuda_ranges_overlap(o, st)) {
+            return false;
+        }
+    }
+    // the nodes between the state update and the convolution's input run before the fused kernel: none may touch the
+    // window's inputs, the state or the concat
+    for (int j = cp + 1; j < launch; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n) || ggml_is_empty(n)) {
+            continue;
+        }
+        for (int k = -1; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * t = k < 0 ? n : n->src[k];
+            if (t == nullptr || ggml_is_empty(t)) {
+                continue;
+            }
+            if (ggml_cuda_ranges_overlap(t, past) || ggml_cuda_ranges_overlap(t, st) || ggml_cuda_ranges_overlap(t, x) ||
+                    ggml_cuda_ranges_overlap(t, concat) || (idx && ggml_cuda_ranges_overlap(t, concat->src[0]->src[1]))) {
+                return false;
+            }
+        }
+    }
+    int idxs[16];
+    ggml_op ops[16];
+    int n = 0;
+    idxs[n] = i;        ops[n++] = GGML_OP_CONCAT;
+    idxs[n] = kept_idx; ops[n++] = GGML_OP_VIEW;
+    idxs[n] = cp;       ops[n++] = GGML_OP_CPY;
+    if (dim == 1) {
+        idxs[n] = s - 2; ops[n++] = GGML_OP_TRANSPOSE;
+        idxs[n] = s - 1; ops[n++] = GGML_OP_CONT;
+    }
+    const ggml_op tail[] = { GGML_OP_SSM_CONV, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW,
+        GGML_OP_RMS_NORM, GGML_OP_SCALE };
+    for (int k = 0; k < 8; ++k) {
+        idxs[n] = s + k; ops[n++] = tail[k];
+    }
+    const int outs[] = { cp, s + 1, s + 4, s + 7 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outs, 4)) {
+        return false;
+    }
+    m.cpy    = cp;
+    m.launch = launch;
+    m.conv   = s;
+    return true;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -3243,6 +3428,47 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (gdn_prep_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+        // the fused step runs where the convolution's input is: the concat and the state update are skipped at the
+        // concat, the nodes in between (if any compute) run in order, and the kernel is launched at the SSM_CONV (or
+        // the CONT before it); with nothing to run in between, it is launched at the concat
+        if (gdn_conv_fusion_enabled()) {
+            qwen4_gdn_conv_match m;
+            auto launch = [&](int ci) {
+                const int s = m.conv;
+                ggml_cuda_op_qwen4_gdn_conv_qk(*cuda_ctx, cgraph->nodes[ci], cgraph->nodes[m.cpy], cgraph->nodes[s],
+                        cgraph->nodes[s + 1], cgraph->nodes[s + 3], cgraph->nodes[s + 4], cgraph->nodes[s + 6], cgraph->nodes[s + 7]);
+            };
+            if (node->op == GGML_OP_CONCAT && ggml_cuda_match_qwen4_gdn_conv_qk(cgraph, i, m)) {
+                bool idle = true;
+                for (int j = m.cpy + 1; j < m.launch; ++j) {
+                    idle = idle && (ggml_cuda_is_view_or_noop(cgraph->nodes[j]) || ggml_is_empty(cgraph->nodes[j]));
+                }
+                if (!idle) {
+                    return m.cpy - i;
+                }
+                launch(i);
+                return m.conv + 7 - i;
+            }
+            const ggml_tensor * concat = nullptr;
+            if (node->op == GGML_OP_SSM_CONV && node->src[0]->op == GGML_OP_CONCAT) {
+                concat = node->src[0];
+            } else if (node->op == GGML_OP_CONT && node->src[0]->op == GGML_OP_TRANSPOSE &&
+                    node->src[0]->src[0]->op == GGML_OP_CONCAT) {
+                concat = node->src[0]->src[0];
+            }
+            if (concat) {
+                for (int j = i - 1; j >= 0 && j > i - 80; --j) {
+                    if (cgraph->nodes[j] != concat) {
+                        continue;
+                    }
+                    if (ggml_cuda_match_qwen4_gdn_conv_qk(cgraph, j, m) && m.launch == i) {
+                        launch(j);
+                        return m.conv + 7 - i;
+                    }
+                    break;
+                }
+            }
+        }
         if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_qwen4_qk_l2norm(cgraph, i)) {
             ggml_cuda_op_qwen4_qk_l2norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 4]);
             return 4;

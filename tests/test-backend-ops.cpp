@@ -5665,6 +5665,93 @@ struct test_qwen4_gdn_prep : public test_case {
     }
 };
 
+// the qwen4exp GDN convolution step (concat with the state, state update, ssm_conv + silu) and the q/k l2 norms,
+// fused for 1..8 tokens; the output holds the new state, both norms and the v part of the silu output
+struct test_qwen4_gdn_conv : public test_case {
+    const int64_t n_tokens;
+    const bool    mid;        // an unrelated node between the state copy and the convolution (the fused kernel waits for it)
+    const bool    rollback;   // the draft-rollback form: history columns picked by GET_ROWS, the window as [C, 3 + T]
+                              // through TRANSPOSE + CONT, the whole window kept
+
+    test_qwen4_gdn_conv(int64_t n_tokens = 1, bool mid = false, bool rollback = false)
+        : n_tokens(n_tokens), mid(mid), rollback(rollback) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_GDN_CONV";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_tokens, mid, rollback);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % (int) (3 + n_tokens + 1);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 128, hk = 16, hv = 32, C = d*(2*hk + hv), T = n_tokens;
+        ggml_tensor * state = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*C);
+        ggml_set_name(state, "conv_state");
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_set_name(w, "conv_w");
+
+        ggml_tensor * upd;
+        ggml_tensor * conv;
+        if (!rollback) {
+            ggml_tensor * past   = ggml_reshape_2d(ctx, state, 3, C);
+            ggml_tensor * concat = ggml_concat(ctx, past, ggml_transpose(ctx, x), 0);
+            ggml_tensor * last   = ggml_view_2d(ctx, concat, 3, C, concat->nb[1], T*sizeof(float));
+            upd  = ggml_cpy(ctx, last, ggml_view_1d(ctx, state, 3*C, 0));
+            conv = ggml_silu(ctx, ggml_ssm_conv(ctx, concat, w));
+        } else {
+            ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 3 + T + 1);
+            ggml_set_name(hist, "conv_hist");
+            ggml_tensor * cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+            ggml_set_name(cols, "cols");
+            ggml_tensor * concat = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+            ggml_tensor * win    = ggml_view_2d(ctx, concat, C, 3 + T, concat->nb[1], 0);
+            upd  = ggml_cpy(ctx, win, ggml_view_2d(ctx, hist, C, 3 + T, hist->nb[1], 0));
+            conv = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, concat)), w));
+        }
+        ggml_tensor * q = ggml_view_3d(ctx, conv, d, hk, T, d*sizeof(float), conv->nb[1], 0);
+        ggml_tensor * k = ggml_view_3d(ctx, conv, d, hk, T, d*sizeof(float), conv->nb[1], d*hk*sizeof(float));
+        const float eps = 1e-6f;
+        ggml_tensor * qn = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps/d), 1.0f/sqrtf((float) d));
+        ggml_tensor * kn = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps/d), 1.0f/sqrtf((float) d));
+        ggml_tensor * qk = ggml_reshape_1d(ctx, ggml_add(ctx, qn, kn), d*hk*T);
+        ggml_tensor * v  = ggml_cont(ctx, ggml_view_2d(ctx, conv, d*hv, T, conv->nb[1], 2*d*hk*sizeof(float)));
+
+        ggml_tensor * rest = ggml_concat(ctx, qk, ggml_reshape_1d(ctx, v, d*hv*T), 0);
+        if (mid) {
+            // visited after the state copy and before the convolution
+            ggml_tensor * other = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096);
+            ggml_set_name(other, "other");
+            rest = ggml_concat(ctx, ggml_scale(ctx, other, 2.0f), rest, 0);
+        }
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, upd, ggml_nelements(upd)), rest, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_qwen4_hc_mix : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -13953,6 +14040,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_shexp_gate(2048, n_tokens));
     }
     test_cases.emplace_back(new test_qwen4_shexp_gate(2560, 1));
+    for (int64_t t : { 1, 2, 3, 8, 9 }) {   // 9: not fused
+        for (bool rollback : { false, true }) {
+            test_cases.emplace_back(new test_qwen4_gdn_conv(t, false, rollback));
+            test_cases.emplace_back(new test_qwen4_gdn_conv(t, true, rollback));
+        }
+    }
     for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
