@@ -29,6 +29,12 @@
 #include <cstring>
 #include <initializer_list>
 
+// GGML_CUDA_FUSE_HC_POST_SIGMOID=0 turns off the Qwen4 sigmoid -> scale -> hc_post fusion (A/B testing)
+static bool hc_post_sigmoid_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_POST_SIGMOID"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -3606,7 +3612,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+    // Qwen4 hyper-connection combine: w = 2 * sigmoid(inject), then hc_post (no scale before the sigmoid);
+    // GGML_CUDA_FUSE_HC_POST_SIGMOID=0 turns it off (A/B)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
+            hc_post_sigmoid_fusion_enabled()) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }
