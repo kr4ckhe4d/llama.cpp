@@ -3015,9 +3015,14 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     }
     const int64_t n_lo = vw->ne[0];
     if (wd->ne[0] != K || wd->ne[1] < n_lo || down->ne[1] != T || vw->view_offs != 0 || vw->ne[1] != T ||
-        vw->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float) || n_lo % QK8_0 != 0 || n_lo > HC_MIX_MAX_LO ||
+        vw->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float) || (n_lo != 128 && n_lo != 256 && n_lo != 512) ||
         wu->ne[0] != n_lo || wu->ne[1] != K || up->ne[1] != T || pre->ne[0] != E || pre->ne[1] != T ||
         pre->nb[0] != sizeof(float) || wd->nb[0] != sizeof(block_q8_0) || wu->nb[0] != sizeof(block_q8_0)) {
+        return false;
+    }
+    // the down kernel reads x and gamma as float4
+    if ((uintptr_t) x->data % 16 != 0 || x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 ||
+        (uintptr_t) wn->data % 16 != 0 || (wn->ne[1] > 1 && wn->nb[1] % 16 != 0)) {
         return false;
     }
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, (const int[]) { i + 5, i + 10 }, 2)) {

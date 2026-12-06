@@ -417,8 +417,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 //           1/rms applied per q8_0 block, the 1/hc scale. Writes the normalized streams (each block a slice, for
 //           hc_pre) and the scaled down+inject rows (the inject rows are read later by the combine).
 // Kernel 2: silu of the down rows, the up rows (each warp 2 embedding columns x hc streams), hc_pre in the warp.
-// Activations stay f32 (bf16 in shared memory for 2-3 tokens) where the separate path quantizes them to q8_1, so the
-// results differ by about the q8_1 rounding (test-backend-ops NMSE 3e-7 .. 1e-4 against the CPU reference).
+// Activations are rounded as quantize_q8_1 rounds them (int8 per value, an f16 scale per 32) and the dot products are
+// int8 (dp4a), as in mul_mat_vec_q. With f32 activations the output was further from a Q8_0 reference (wikitext KLD
+// 0.0279 against 0.0253 for the separate path); with this rounding it is 0.0248.
 
 static constexpr int HC_MIX_THREADS   = 256;
 static constexpr int HC_MIX_WARPS     = HC_MIX_THREADS / 32;
@@ -428,7 +429,7 @@ static_assert(HC_MIX_EPB % HC_MIX_WARPS == 0 && HC_MIX_NHC == DSV4_HC, "hc mix b
 // before anything else in the kernel, so their latency overlaps the norm / silu prologue.
 struct hc_mix_wpart {
     uint32_t q[2];   // 8 int8
-    float    d;
+    uint32_t dh;     // f16 scale, raw: converting it at load time made the compiler wait for each load in turn
 };
 
 static __device__ __forceinline__ hc_mix_wpart hc_mix_load_part(const block_q8_0 * b, int q) {
@@ -436,39 +437,32 @@ static __device__ __forceinline__ hc_mix_wpart hc_mix_load_part(const block_q8_0
     hc_mix_wpart r;
     r.q[0] = (uint32_t) p[0] | ((uint32_t) p[1] << 16);
     r.q[1] = (uint32_t) p[2] | ((uint32_t) p[3] << 16);
-    r.d    = __half2float(b->d);
+    r.dh   = *(const uint16_t *) &b->d;
     return r;
 }
 
-static __device__ __forceinline__ float hc_mix_q(const hc_mix_wpart & w, int i) {
-    return (float) (int8_t) ((w.q[i/4] >> (8*(i%4))) & 0xff);
+static __device__ __forceinline__ float hc_mix_d(const hc_mix_wpart & w) {
+    return __half2float(__ushort_as_half((unsigned short) w.dh));
 }
 
-
-// gamma*x (not yet normalized) in shared memory: f32 for one token (32 KiB at n_embd 2048), bf16 for 2-3 tokens. The
-// raw residual streams can exceed the f16 range; bf16 keeps 8 bits of mantissa, no coarser than the q8_1 activations
-// of the separate path.
-template <int T> struct hc_mix_xs_type { using type = nv_bfloat16; };
-template <>      struct hc_mix_xs_type<1> { using type = float; };
-
-static __device__ __forceinline__ void hc_mix_get8(const float * p, float * v) {
-    const float4 a = ((const float4 *) p)[0];
-    const float4 b = ((const float4 *) p)[1];
-    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-}
-static __device__ __forceinline__ void hc_mix_get8(const nv_bfloat16 * p, float * v) {
-    const uint4 u = *(const uint4 *) p;
-    const uint32_t w[4] = { u.x, u.y, u.z, u.w };
+// N independent warp reductions, one butterfly level at a time: each level's shuffles (ds_bpermute on RDNA) are issued
+// together, so N reductions cost about one reduction's latency, not N
+template <int N, bool is_max>
+static __device__ __forceinline__ void hc_mix_warp_reduce(float * v) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        v[2*i + 0] = __uint_as_float(w[i] << 16);
-        v[2*i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float o[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            o[i] = ggml_cuda_shfl_xor(v[i], offset, 32);
+        }
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            v[i] = is_max ? fmaxf(v[i], o[i]) : v[i] + o[i];
+        }
     }
 }
 
-// EPT = n_embd / HC_MIX_THREADS: elements of each stream per thread in the norm pass (compile time, so x and gamma
-// are loaded into registers in one batch). Loads complete in order (vmcnt), so the loads used first are issued first:
-// x and gamma, then the weights, which arrive while the norm is computed.
 static constexpr int HC_MIX_DOWN_THREADS = 1024;
 static constexpr int HC_MIX_DOWN_ROWS    = 8;
 
@@ -484,12 +478,16 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     constexpr int NW     = NT / 32;                       // warps per block
     constexpr int WPR = NW / ROWS;  // warps per down row
     constexpr int n_embd = NE;
-    constexpr int EPT    = (NE + NT - 1) / NT;            // elements of each stream per thread
     constexpr int K      = HC*n_embd;
-    using xs_t = typename hc_mix_xs_type<T>::type;
+    constexpr int GPS    = n_embd / QK8_0;               // q8 groups per stream
+    constexpr int NG     = T*K / QK8_0;                  // q8 groups in the block's input
+    static_assert(NG <= NT, "one q8 group per thread");
+    // gamma*x as q8_1 would hold it: int8 [T][K] and one f32 scale (f16-rounded) per 32 values [T][K/32]
     extern __shared__ char hc_mix_smem[];
-    xs_t * xs = (xs_t *) hc_mix_smem;   // [T][K]
-    __shared__ float red[NW][T*HC];
+    int8_t * xq = (int8_t *) hc_mix_smem;
+    float  * xd = (float *) (hc_mix_smem + T*K);
+    __shared__ __align__(16) float gss[NG];             // sum of squares of each group
+    __shared__ float red[NW][T];
     __shared__ float inv[T*HC];
 
     ggml_cuda_pdl_lc();
@@ -499,24 +497,28 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     const int lane = tid % 32;
     const int warp = tid / 32;
 
-    // 0a. x and gamma of this thread: e = tid + i*NT
-    float xr[T][HC][EPT];
-    float gr[HC][EPT];
+    // 0a. one q8 group (32 consecutive values of one stream of one token) per thread, x and gamma as float4. Threads
+    //     past the last group load the last group again (no branch around loads) and store nothing.
+    const bool g_in = tid < NG;
+    const int  g    = min(tid, NG - 1);
+    const int  gt   = g / (K/QK8_0);                     // token
+    const int  gk   = (g - gt*(K/QK8_0))*QK8_0;          // first k of the group
+    const int  gh   = gk / n_embd;                       // stream
+    const int  ge   = gk - gh*n_embd;                    // first embedding column
+    float4 xg[QK8_0/4];
+    float4 wg[QK8_0/4];
+    {
+        const float4 * xp = (const float4 *) (x  + ge + gh*sx1 + gt*sx2);
+        const float4 * wp4 = (const float4 *) (wn + ge + gh*swn1);
 #pragma unroll
-    for (int h = 0; h < HC; ++h) {
+        for (int i = 0; i < QK8_0/4; ++i) {
+            xg[i] = xp[i];
+        }
 #pragma unroll
-        for (int i = 0; i < EPT; ++i) {
-            const int e = tid + i*NT;
-            if (NE % NT == 0 || e < NE) {
-#pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    xr[t][h][i] = x[e + h*sx1 + t*sx2];
-                }
-                gr[h][i] = wn[e + h*swn1];
-            }
+        for (int i = 0; i < QK8_0/4; ++i) {
+            wg[i] = wp4[i];
         }
     }
-
     // 0b. this lane's weights: WPR warps per row, 4 lanes per q8_0 block, 8 blocks per warp step
     const int  row    = blockIdx.x*ROWS + warp / WPR;
     const int  wr     = warp % WPR;
@@ -526,41 +528,60 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     const int  ib0    = wr*8 + lane/4;
     constexpr int stride = WPR*8;
     constexpr int NJ     = (nb + stride - 1) / stride;
+    static_assert(nb % stride == 0, "whole warp steps");
+    // no branch around the loads (a branch made the compiler wait for each one): the padding rows of the last block
+    // load a valid row and their sums are dropped
+    const int row_ld = min(row, nrows - 1);
     hc_mix_wpart wp[NJ];
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
-        const int ib = ib0 + j*stride;
-        if (row < nrows && ib < nb) {
-            wp[j] = hc_mix_load_part(wd + (int64_t) row*swd1 + ib, q);
-        }
+        wp[j] = hc_mix_load_part(wd + (int64_t) row_ld*swd1 + ib0 + j*stride, q);
     }
 
-    // 1. gamma*x into shared memory, sum of squares of each stream of each token
+    // 1. gamma*x rounded as quantize_q8_1 rounds the normalized stream (1/rms is one factor per stream, so the
+    //    int8 are the same), sum of squares of the group
+    {
+        float v[QK8_0];
+        float ss   = 0.0f;
+        float amax = 0.0f;
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < QK8_0/4; ++i) {
+            const float4 a = xg[i], w = wg[i];
+            ss += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+            v[4*i + 0] = a.x*w.x; v[4*i + 1] = a.y*w.y; v[4*i + 2] = a.z*w.z; v[4*i + 3] = a.w*w.w;
+        }
 #pragma unroll
-        for (int h = 0; h < HC; ++h) {
-            float s = 0.0f;
+        for (int i = 0; i < QK8_0; ++i) {
+            amax = fmaxf(amax, fabsf(v[i]));
+        }
+        const float d  = amax / 127.0f;
+        const float id = amax == 0.0f ? 0.0f : 1.0f / d;
+        int packed[QK8_0/4];
 #pragma unroll
-            for (int i = 0; i < EPT; ++i) {
-                if (NE % NT == 0 || tid + i*NT < NE) {
-                    const float v = xr[t][h][i];
-                    s += v*v;
-                    xs[t*K + h*n_embd + tid + i*NT] = ggml_cuda_cast<xs_t>(v*gr[h][i]);
-                }
-            }
-            s = warp_reduce_sum<32>(s);
-            if (lane == 0) {
-                red[warp][t*HC + h] = s;
-            }
+        for (int i = 0; i < QK8_0/4; ++i) {
+            const int q0 = (int) roundf(v[4*i + 0]*id) & 0xff;
+            const int q1 = (int) roundf(v[4*i + 1]*id) & 0xff;
+            const int q2 = (int) roundf(v[4*i + 2]*id) & 0xff;
+            const int q3 = (int) roundf(v[4*i + 3]*id) & 0xff;
+            packed[i] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        if (g_in) {
+            int4 * dstq = (int4 *) (xq + gt*K + gk);
+            dstq[0] = make_int4(packed[0], packed[1], packed[2], packed[3]);
+            dstq[1] = make_int4(packed[4], packed[5], packed[6], packed[7]);
+            xd[g] = __half2float(__float2half(d));
+            gss[g] = ss;
         }
     }
     __syncthreads();
+    // per-stream sums: thread (t, h) adds the GPS group sums of its stream in a fixed order
     if (tid < T*HC) {
+        const float4 * p = (const float4 *) (gss + tid*GPS);
         float s = 0.0f;
 #pragma unroll
-        for (int w = 0; w < NW; ++w) {
-            s += red[w][tid];
+        for (int i = 0; i < GPS/4; ++i) {
+            const float4 v4 = p[i];
+            s += (v4.x + v4.y) + (v4.z + v4.w);
         }
         inv[tid] = rsqrtf(s / n_embd + eps);
     }
@@ -578,7 +599,7 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
         }
     }
 
-    // 3. down+inject rows from the registers; 1/rms of the block's stream applied per block
+    // 3. down+inject rows from the registers, int8 dot products; 1/rms of the block's stream applied per block
     float acc[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -587,30 +608,17 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
         const int ib = ib0 + j*stride;
-        if (row < nrows && ib < nb) {
+        {
             const int h = ib / nbh;
-            float w[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                w[i] = hc_mix_q(wp[j], i);
-            }
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                float xv[8];
-                hc_mix_get8(xs + t*K + ib*QK8_0 + 8*q, xv);
-                float s = 0.0f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    s += w[i]*xv[i];
-                }
-                acc[t] += (wp[j].d*inv[t*HC + h])*s;
+                const int2 xv   = *(const int2 *) (xq + t*K + ib*QK8_0 + 8*q);
+                const int  sumi = ggml_cuda_dp4a((int) wp[j].q[1], xv.y, ggml_cuda_dp4a((int) wp[j].q[0], xv.x, 0));
+                acc[t] += (hc_mix_d(wp[j])*xd[t*(K/QK8_0) + ib]*inv[t*HC + h])*(float) sumi;
             }
         }
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t) {
-        acc[t] = warp_reduce_sum<32>(acc[t]);
-    }
+    hc_mix_warp_reduce<T, false>(acc);
     __syncthreads();   // red is reused
     if (lane == 0) {
 #pragma unroll
@@ -634,19 +642,22 @@ static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
     }
 }
 
-static constexpr int HC_MIX_UP_MAXB = HC_MIX_MAX_LO / QK8_0 / 8;   // q8_0 blocks per lane and row in the up kernel
 static constexpr int HC_MIX_UP_EPW  = HC_MIX_EPB / HC_MIX_WARPS;   // embedding columns per warp
 static constexpr int HC_MIX_UP_RPW  = HC_MIX_UP_EPW*DSV4_HC;       // rows per warp
 
-template <int T>
+template <int T, int NLO>
 static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
-        const float * __restrict__ lo, const int64_t slo1, const int n_lo,
+        const float * __restrict__ lo, const int64_t slo1,
         const block_q8_0 * __restrict__ wu, const int64_t swu1,
         const float * __restrict__ xn, const int64_t sxn1,
         float * __restrict__ dst, const int64_t sd1,
         const int n_embd, const float pre_scale) {
     constexpr int HC = DSV4_HC;
-    __shared__ float los[T][HC_MIX_MAX_LO];
+    constexpr int n_lo = NLO;
+    constexpr int nb   = NLO / QK8_0;                 // q8_0 blocks per up row
+    constexpr int MAXB = (nb + 7) / 8;                // per lane (4 lanes a block, 8 blocks a warp step)
+    __shared__ __align__(16) int8_t lq[T][NLO];       // silu of the down rows as q8_1 would hold it
+    __shared__ float ld[T][NLO/QK8_0];
 
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
@@ -655,11 +666,10 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int q    = lane % 4;
-    const int nb   = n_lo / QK8_0;
     const int e0   = (blockIdx.x*HC_MIX_WARPS + warp)*HC_MIX_UP_EPW;   // first embedding column of this warp
 
     // 0. loads in the order of use (they complete in order): the down rows for silu, the weights, the streams
-    constexpr int LPT = (HC_MIX_MAX_LO + HC_MIX_THREADS - 1) / HC_MIX_THREADS;
+    constexpr int LPT = (NLO + HC_MIX_THREADS - 1) / HC_MIX_THREADS;
     float lv[T][LPT];
 #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -671,38 +681,53 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
             }
         }
     }
-    // weights of this lane: rows h*n_embd + e for the warp's columns e and all streams h
-    hc_mix_wpart wp[HC_MIX_UP_RPW][HC_MIX_UP_MAXB];
+    // weights of this lane: rows h*n_embd + e for the warp's columns e and all streams h. No branches around the
+    // loads (the compiler waited for each load inside one): lanes past the last block (n_lo < 256) load the last
+    // block again and their sums are zeroed
+    hc_mix_wpart wp[HC_MIX_UP_RPW][MAXB];
 #pragma unroll
     for (int r = 0; r < HC_MIX_UP_RPW; ++r) {
         const block_q8_0 * wrow = wu + (int64_t) ((r % HC)*n_embd + e0 + r / HC)*swu1;
 #pragma unroll
-        for (int j = 0; j < HC_MIX_UP_MAXB; ++j) {
-            const int ib = lane/4 + 8*j;
-            if (ib < nb) {
-                wp[r][j] = hc_mix_load_part(wrow + ib, q);
-            }
+        for (int j = 0; j < MAXB; ++j) {
+            wp[r][j] = hc_mix_load_part(wrow + min(lane/4 + 8*j, nb - 1), q);
         }
     }
-    // lanes l < EPW*T finish column e0 + l/T of token l%T; their normalized streams
-    const int el = lane / T;
-    const int te = lane % T;
+    // lanes l < EPW*T finish column e0 + l/T of token l%T; their normalized streams (other lanes load a valid copy)
+    const int lc = min(lane, HC_MIX_UP_EPW*T - 1);
+    const int el = lc / T;
+    const int te = lc % T;
     float xv[HC];
-    if (lane < HC_MIX_UP_EPW*T) {
 #pragma unroll
-        for (int ih = 0; ih < HC; ++ih) {
-            xv[ih] = xn[ih*n_embd + e0 + el + te*sxn1];
-        }
+    for (int ih = 0; ih < HC; ++ih) {
+        xv[ih] = xn[ih*n_embd + e0 + el + te*sxn1];
     }
 
-    // 1. silu of the down rows
+    // 1. silu of the down rows, rounded as quantize_q8_1 (n_lo is a multiple of 32: a q8 group is one warp)
+    float sv[T*LPT];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < LPT; ++i) {
+            const bool in = tid + i*HC_MIX_THREADS < n_lo;
+            const float v = in ? lv[t][i] / (1.0f + expf(-lv[t][i])) : 0.0f;
+            lv[t][i]          = v;
+            sv[t*LPT + i]     = fabsf(v);
+        }
+    }
+    hc_mix_warp_reduce<T*LPT, true>(sv);
 #pragma unroll
     for (int t = 0; t < T; ++t) {
 #pragma unroll
         for (int i = 0; i < LPT; ++i) {
             const int c = tid + i*HC_MIX_THREADS;
             if (c < n_lo) {
-                los[t][c] = lv[t][i] / (1.0f + expf(-lv[t][i]));
+                const float amax = sv[t*LPT + i];
+                const float d    = amax / 127.0f;
+                lq[t][c] = (int8_t) (amax == 0.0f ? 0.0f : roundf(lv[t][i] * __builtin_amdgcn_rcpf(d)));
+                if (lane == 0) {
+                    ld[t][c/QK8_0] = __half2float(__float2half(d));
+                }
             }
         }
     }
@@ -718,32 +743,23 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_up_pre(
         }
     }
 #pragma unroll
-    for (int j = 0; j < HC_MIX_UP_MAXB; ++j) {
-        const int ib = lane/4 + 8*j;
-        if (ib < nb) {
+    for (int j = 0; j < MAXB; ++j) {
+        const int  ibr = lane/4 + 8*j;
+        const int  ib  = min(ibr, nb - 1);
+        {
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                float x8[8];
-                hc_mix_get8(&los[t][ib*QK8_0 + 8*q], x8);
+                const int2  xv = *(const int2 *) &lq[t][ib*QK8_0 + 8*q];
+                const float dx = nb % 8 == 0 || ibr < nb ? ld[t][ib] : 0.0f;
 #pragma unroll
                 for (int r = 0; r < HC_MIX_UP_RPW; ++r) {
-                    float s = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        s += hc_mix_q(wp[r][j], i)*x8[i];
-                    }
-                    acc[r][t] += wp[r][j].d*s;
+                    const int sumi = ggml_cuda_dp4a((int) wp[r][j].q[1], xv.y, ggml_cuda_dp4a((int) wp[r][j].q[0], xv.x, 0));
+                    acc[r][t] += (hc_mix_d(wp[r][j])*dx)*(float) sumi;
                 }
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < HC_MIX_UP_RPW; ++r) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            acc[r][t] = warp_reduce_sum<32>(acc[r][t]);
-        }
-    }
+    hc_mix_warp_reduce<HC_MIX_UP_RPW*T, false>(&acc[0][0]);
 
     // 3. hc_pre: mean over the streams of xn * sigmoid(gate)
     if (lane < HC_MIX_UP_EPW*T) {
@@ -788,7 +804,7 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     // cut that L2 traffic (33 blocks: 5.2 / 8.0 us at 1 / 3 tokens cache-warm, against 7.0 / 14.3 with 130 blocks of 256)
     const dim3 grid_down((nrows + HC_MIX_DOWN_ROWS - 1) / HC_MIX_DOWN_ROWS, 1, 1);
     const dim3 block_down(HC_MIX_DOWN_THREADS, 1, 1);
-    const size_t smem = (size_t) T*K*sizeof(typename hc_mix_xs_type<T>::type);
+    const size_t smem = (size_t) T*K + (size_t) T*(K/QK8_0)*sizeof(float);
     auto down_kernel = n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>
                                       : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>;
     GGML_ASSERT(n_embd == 2048 || n_embd == 2560);
@@ -801,8 +817,10 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
             eps, scale);
 
     const dim3 grid_up(n_embd / HC_MIX_EPB, 1, 1);   // HC_MIX_EPB columns per block
-    ggml_cuda_kernel_launch(qwen4_hc_mix_up_pre<T>, ggml_cuda_kernel_launch_params(grid_up, block_dims, 0, ctx.stream()),
-            (const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)), n_lo,
+    auto up_kernel = n_lo == 128 ? qwen4_hc_mix_up_pre<T, 128> : n_lo == 256 ? qwen4_hc_mix_up_pre<T, 256> : qwen4_hc_mix_up_pre<T, 512>;
+    GGML_ASSERT(n_lo == 128 || n_lo == 256 || n_lo == 512);
+    ggml_cuda_kernel_launch(up_kernel, ggml_cuda_kernel_launch_params(grid_up, block_dims, 0, ctx.stream()),
+            (const float *) lo->data, (int64_t) (lo->nb[1]/sizeof(float)),
             (const block_q8_0 *) wu->data, (int64_t) (wu->nb[1]/sizeof(block_q8_0)),
             (const float *) mul->data, (int64_t) (mul->nb[2]/sizeof(float)),
             (float *) pre->data, (int64_t) (pre->nb[1]/sizeof(float)),

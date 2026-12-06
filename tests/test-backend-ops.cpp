@@ -5607,7 +5607,7 @@ struct test_qwen4_hc_mix : public test_case {
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        return 5e-4;  // f32 activations in the fused path, q8 in the reference: 3e-7 .. 1e-4 seen
+        return 1e-4;  // q8-rounded activations as the reference, rounded from gamma*x: 1e-7 .. 5e-6 seen
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
