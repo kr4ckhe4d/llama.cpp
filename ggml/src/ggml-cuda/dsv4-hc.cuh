@@ -43,6 +43,11 @@ static inline bool ggml_cuda_qwen4_gdn_conv_indexed(const ggml_tensor * concat) 
 void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * cpy,
         const ggml_tensor * conv, ggml_tensor * silu, const ggml_tensor * qn, ggml_tensor * qs,
         const ggml_tensor * kn, ggml_tensor * ks);
+
+// the GDN layer's gated norm, MUL(MUL(RMS_NORM(x), w), SIGMOID(z)), as one kernel, bit-identical; with mm_src1 (the
+// next matmul's input, a reshape of out) it also writes the q8_1 copy of out into a q8_1 cache slot for that matmul
+void ggml_cuda_op_qwen4_gdn_out(ggml_backend_cuda_context & ctx, const ggml_tensor * rn, const ggml_tensor * mw,
+        const ggml_tensor * sig, ggml_tensor * out, const ggml_tensor * mm_src1);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);

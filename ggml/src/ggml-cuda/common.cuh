@@ -1488,6 +1488,7 @@ struct ggml_cuda_q8_1_cache {
         cudaStream_t stream    = nullptr;
         uint64_t     used      = 0;
         bool         valid     = false;
+        bool         pending   = false;
         char       * buf       = nullptr;
     };
 
@@ -1524,9 +1525,61 @@ struct ggml_cuda_q8_1_cache {
 
     void clear() {
         for (slot & e : s) {
-            e.valid = false;
+            e.valid   = false;
+            e.pending = false;
         }
         n_valid = 0;
+    }
+
+    static void set_key(slot & x, const ggml_tensor * src1, int64_t ne10_padded, cudaStream_t stream) {
+        x.src_begin   = (const char *) src1->data;
+        x.src_end     = x.src_begin + ggml_nbytes(src1);
+        x.type        = src1->type;
+        x.ne10_padded = ne10_padded;
+        x.stream      = stream;
+        for (int k = 0; k < 4; ++k) {
+            x.ne[k] = src1->ne[k];
+            x.nb[k] = src1->nb[k];
+        }
+    }
+
+    // A fused kernel that also writes the q8_1 copy of its output (for the matmul that reads it next) takes a slot
+    // here. The slot is pending: it becomes valid in commit(), which the graph loop calls after it has dropped the
+    // slots that the fused nodes overwrite (that would include this one, as its key is the fused kernel's output).
+    char * reserve(const ggml_tensor * src1, int64_t ne10_padded, size_t size, cudaStream_t stream) {
+        if (!enabled || size > SLOT_BYTES) {
+            return nullptr;
+        }
+        slot * victim = nullptr;
+        for (slot & x : s) {
+            if (x.pending) {
+                continue;
+            }
+            if (!victim || (!x.valid && victim->valid) || (x.valid == victim->valid && x.used < victim->used)) {
+                victim = &x;
+            }
+        }
+        if (!victim) {
+            return nullptr;
+        }
+        if (victim->valid) {
+            victim->valid = false;
+            --n_valid;
+        }
+        set_key(*victim, src1, ne10_padded, stream);
+        victim->used    = ++tick;
+        victim->pending = true;
+        return victim->buf;
+    }
+
+    void commit() {
+        for (slot & x : s) {
+            if (x.pending) {
+                x.pending = false;
+                x.valid   = true;
+                ++n_valid;
+            }
+        }
     }
 
     void invalidate(const ggml_tensor * node) {
@@ -1559,9 +1612,15 @@ struct ggml_cuda_q8_1_cache {
                 hit = true;
                 return x.buf;
             }
+            if (x.pending) {
+                continue;
+            }
             if (!victim || (!x.valid && victim->valid) || (x.valid == victim->valid && x.used < victim->used)) {
                 victim = &x;
             }
+        }
+        if (!victim) {
+            return nullptr;
         }
         if (!victim->valid) {
             ++n_valid;

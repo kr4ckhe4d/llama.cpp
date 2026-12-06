@@ -3139,6 +3139,84 @@ static bool gdn_conv_fusion_enabled() {
     return on;
 }
 
+// GGML_CUDA_FUSE_GDN_OUT=0 turns off the GDN output fusion (gated norm, with the q8_1 copy for ssm_out)
+static bool gdn_out_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_OUT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// qwen4exp GDN output, build_norm_gated: RMS_NORM(x) MUL(., w) [views] UNARY(SIGMOID, z) MUL(norm, sig), on 128-wide
+// rows; then, after views, the ssm_out MUL_MAT reading the result (mm = -1 if not found: the fusion runs without
+// writing the q8_1 copy)
+struct qwen4_gdn_out_match {
+    int sig, mul, mm;
+};
+
+static bool ggml_cuda_match_qwen4_gdn_out(const ggml_cgraph * cgraph, int i, qwen4_gdn_out_match & m) {
+    const int n = cgraph->n_nodes;
+    if (i + 3 >= n) {
+        return false;
+    }
+    const ggml_tensor * rn = cgraph->nodes[i];
+    const ggml_tensor * mw = cgraph->nodes[i + 1];
+    if (rn->op != GGML_OP_RMS_NORM || mw->op != GGML_OP_MUL || (mw->src[0] != rn && mw->src[1] != rn)) {
+        return false;
+    }
+    int j = i + 2;
+    while (j < n && j < i + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j + 1 >= n) {
+        return false;
+    }
+    const ggml_tensor * sig = cgraph->nodes[j];
+    const ggml_tensor * mul = cgraph->nodes[j + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+            !((mul->src[0] == mw && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mw))) {
+        return false;
+    }
+    m.sig = j;
+    m.mul = j + 1;
+    const ggml_tensor * x = rn->src[0];
+    const ggml_tensor * w = mw->src[0] == rn ? mw->src[1] : mw->src[0];
+    const ggml_tensor * z = sig->src[0];
+    if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || rn->type != GGML_TYPE_F32 ||
+            mw->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            x->ne[0] != 128 || x->nb[0] != sizeof(float) || !ggml_cuda_is_aligned(x, 16) ||
+            z->nb[0] != sizeof(float) || !ggml_cuda_is_aligned(z, 16) || !ggml_are_same_shape(x, z) ||
+            !ggml_is_contiguous(w) || ggml_nelements(w) != 128 || w->ne[0] != 128 || (uintptr_t) w->data % 16 != 0 ||
+            !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, x) || (uintptr_t) mul->data % 16 != 0 ||
+            x->ne[1]*x->ne[2]*x->ne[3] > 64*SHEXP_GATE_MAX_T || x->ne[2]*x->ne[3] > SHEXP_GATE_MAX_T ||
+            ggml_cuda_ranges_overlap(mul, x) || ggml_cuda_ranges_overlap(mul, z) || ggml_cuda_ranges_overlap(mul, w)) {
+        return false;
+    }
+    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    const int idxs[] = { i, i + 1, m.sig, m.mul };
+    const int out    = m.mul;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &out, 1)) {
+        return false;
+    }
+    // the matmul: src1 a reshape/view of the whole result, [128*H, rows], no padding needed
+    m.mm = -1;
+    for (int k = m.mul + 1; k < n && k < m.mul + 4; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op == GGML_OP_MUL_MAT) {
+            const ggml_tensor * b = t->src[1];
+            if ((b == mul || b->view_src == mul) && b->data == mul->data && b->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(b) && ggml_nelements(b) == ggml_nelements(mul) && b->ne[2] == 1 && b->ne[3] == 1 &&
+                    b->ne[0] % MATRIX_ROW_PADDING == 0 && b->ne[0] % 128 == 0 && b->ne[1] <= SHEXP_GATE_MAX_T &&
+                    ggml_is_quantized(t->src[0]->type)) {
+                m.mm = k;
+            }
+            break;
+        }
+        if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+    }
+    return true;
+}
+
 // qwen4exp q and k l2 norms, nodes i..i+4: RMS_NORM(q view) SCALE VIEW(k) RMS_NORM SCALE, both on 128-wide rows that
 // rms_norm_f32 would take on its float4 path (16-byte aligned rows and output)
 static bool ggml_cuda_match_qwen4_qk_l2norm(const ggml_cgraph * cgraph, int i) {
@@ -3467,6 +3545,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     }
                     break;
                 }
+            }
+        }
+        if (node->op == GGML_OP_RMS_NORM && gdn_out_fusion_enabled()) {
+            qwen4_gdn_out_match m;
+            if (ggml_cuda_match_qwen4_gdn_out(cgraph, i, m)) {
+                ggml_cuda_op_qwen4_gdn_out(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[m.sig],
+                        cgraph->nodes[m.mul], m.mm >= 0 ? cgraph->nodes[m.mm]->src[1] : nullptr);
+                return m.mul - i;
             }
         }
         if (node->op == GGML_OP_RMS_NORM && ggml_cuda_match_qwen4_qk_l2norm(cgraph, i)) {

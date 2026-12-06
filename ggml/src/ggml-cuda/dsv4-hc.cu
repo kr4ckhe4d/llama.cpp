@@ -1138,3 +1138,111 @@ void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_
             (float *) silu->data, (int64_t) (silu->nb[1]/ts), (float *) qs->data, (float *) ks->data, hq, hk,
             q_eps, q_scale, k_eps, k_scale, n_t);
 }
+
+// ---- Qwen4 GDN layer output ----
+// build_norm_gated: MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) on 128-wide rows, which runs as rms_norm_f32<float, 32, 1,
+// vec, mul> (a 32-thread block per row, a float4 per thread) and unary_gated_op_kernel<op_sigmoid>; then ssm_out's
+// mul_mat_vec_q quantizes the result with quantize_q8_1. Here a warp per row does all three with the same arithmetic.
+// The q8_1 copy goes into a q8_1 cache slot (yq, nullptr if none) that the matmul then finds.
+static constexpr int GDN_OUT_COLS  = 128;
+static constexpr int GDN_OUT_WARPS = 8;
+
+static __global__ void __launch_bounds__(32*GDN_OUT_WARPS) qwen4_gdn_out_gate(
+        const float * x, const int64_t xs1, const int64_t xs2, const int64_t xs3, const int n1, const int n2,
+        const float * w, const float * z, const int64_t zs1, const int64_t zs2, const int64_t zs3, const float eps,
+        float * dst, block_q8_1 * yq, const int n_rows) {
+    ggml_cuda_pdl_lc();
+    const int lane = threadIdx.x % 32;
+    const int r    = blockIdx.x*GDN_OUT_WARPS + threadIdx.x/32;
+    if (r >= n_rows) {
+        return;   // whole warps only: no block-wide sync below
+    }
+    const int i1 = r % n1;
+    const int i2 = (r / n1) % n2;
+    const int i3 = r / (n1*n2);
+
+    ggml_cuda_pdl_sync();
+
+    const float4 xs = ((const float4 *) (x + i3*xs3 + i2*xs2 + i1*xs1))[lane];
+    const float4 zz = ((const float4 *) (z + i3*zs3 + i2*zs2 + i1*zs1))[lane];
+    const float4 m  = ((const float4 *) w)[lane];
+
+    // rms_norm_f32 (block_reduce<SUM, 32> is one warp reduction), then the fused multiply by w
+    float tmp = 0.0f;
+    tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    tmp = block_reduce_policy<block_reduce_method::SUM, float>::reduce(tmp);
+    const float scale = rsqrtf(tmp / GDN_OUT_COLS + eps);
+    float4 rr = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+    rr.x *= m.x;
+    rr.y *= m.y;
+    rr.z *= m.z;
+    rr.w *= m.w;
+
+    // unary_gated: op_sigmoid(z) * normed
+    float4 o;
+    o.x = (1.0f / (1.0f + expf(-zz.x))) * rr.x;
+    o.y = (1.0f / (1.0f + expf(-zz.y))) * rr.y;
+    o.z = (1.0f / (1.0f + expf(-zz.z))) * rr.z;
+    o.w = (1.0f / (1.0f + expf(-zz.w))) * rr.w;
+    ((float4 *) (dst + (int64_t) r*GDN_OUT_COLS))[lane] = o;
+
+    if (yq == nullptr) {
+        return;
+    }
+    // quantize_q8_1: a block of 32 values is 8 lanes here; max and the integer sum do not depend on the order
+    float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, off, 32));
+    }
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(o.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(o.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(o.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(o.w / d);
+    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        sum += ggml_cuda_shfl_xor(sum, off, 32);
+    }
+    block_q8_1 * yb = yq + (int64_t) r*(GDN_OUT_COLS/QK8_1) + lane/8;
+    char4 qv;
+    qv.x = q0;
+    qv.y = q1;
+    qv.z = q2;
+    qv.w = q3;
+    *((char4 *) (yb->qs + 4*(lane % 8))) = qv;
+    if (lane % 8 == 0) {
+        yb->ds = make_half2(d, d * sum);
+    }
+}
+
+void ggml_cuda_op_qwen4_gdn_out(ggml_backend_cuda_context & ctx, const ggml_tensor * rn, const ggml_tensor * mw,
+        const ggml_tensor * sig, ggml_tensor * out, const ggml_tensor * mm_src1) {
+    const ggml_tensor * x = rn->src[0];
+    const ggml_tensor * w = mw->src[0] == rn ? mw->src[1] : mw->src[0];
+    const ggml_tensor * z = sig->src[0];
+    GGML_ASSERT(x->ne[0] == GDN_OUT_COLS && z->ne[0] == GDN_OUT_COLS && ggml_nelements(w) == GDN_OUT_COLS);
+    float eps;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    const int     n_rows = (int) (x->ne[1]*x->ne[2]*x->ne[3]);
+    const int64_t ts     = sizeof(float);
+    cudaStream_t  stream = ctx.stream();
+
+    block_q8_1 * yq = nullptr;
+    if (mm_src1) {
+        // the matmul's input is a reshape of out: [ne10, rows]; only without row padding, so the layout is the same
+        const int64_t ne10 = mm_src1->ne[0];
+        const size_t  size = (size_t) ggml_nrows(mm_src1) * ne10/QK8_1 * sizeof(block_q8_1);
+        if (ne10 % MATRIX_ROW_PADDING == 0) {
+            yq = (block_q8_1 *) ctx.q8_1_cache.reserve(mm_src1, ne10, size, stream);
+        }
+    }
+    const int nb = (n_rows + GDN_OUT_WARPS - 1) / GDN_OUT_WARPS;
+    ggml_cuda_kernel_launch(qwen4_gdn_out_gate,
+            ggml_cuda_kernel_launch_params(dim3(nb, 1, 1), dim3(32*GDN_OUT_WARPS, 1, 1), 0, stream),
+            (const float *) x->data, (int64_t) (x->nb[1]/ts), (int64_t) (x->nb[2]/ts), (int64_t) (x->nb[3]/ts),
+            (int) x->ne[1], (int) x->ne[2], (const float *) w->data,
+            (const float *) z->data, (int64_t) (z->nb[1]/ts), (int64_t) (z->nb[2]/ts), (int64_t) (z->nb[3]/ts), eps,
+            (float *) out->data, yq, n_rows);
+}

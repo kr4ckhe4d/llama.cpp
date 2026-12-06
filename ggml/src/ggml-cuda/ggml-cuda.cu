@@ -3491,6 +3491,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             cuda_ctx->q8_1_cache.invalidate(cgraph->nodes[j]);
                         }
                     }
+                    cuda_ctx->q8_1_cache.commit();   // q8_1 copies a fused kernel wrote for the next matmul
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",

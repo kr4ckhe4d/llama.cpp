@@ -5665,6 +5665,55 @@ struct test_qwen4_gdn_prep : public test_case {
     }
 };
 
+// the qwen4exp GDN output: gated norm MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) then the ssm_out matmul (Q8_0); fused for
+// 1..8 tokens, the fused kernel also writing the matmul's q8_1 input
+struct test_qwen4_gdn_out : public test_case {
+    const int64_t n_tokens;
+    const bool    mm;   // false: no matmul after it (the f32 result is the output)
+
+    test_qwen4_gdn_out(int64_t n_tokens = 1, bool mm = true) : n_tokens(n_tokens), mm(mm) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_GDN_OUT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_tokens, mm);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 128, H = 32;
+        // x as a view into a larger buffer (the GDN result also holds the new state)
+        ggml_tensor * xs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H*n_tokens + 4096, 1);
+        ggml_set_name(xs, "gdn_result");
+        ggml_tensor * x = ggml_view_4d(ctx, xs, d, H, n_tokens, 1, d*sizeof(float), d*H*sizeof(float),
+                                       d*H*n_tokens*sizeof(float), 0);
+        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H, n_tokens);
+        ggml_set_name(z, "z");
+        ggml_tensor * z4 = ggml_view_4d(ctx, z, d, H, n_tokens, 1, d*sizeof(float), z->nb[1], z->nb[1]*n_tokens, 0);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
+        ggml_set_name(w, "ssm_norm");
+        ggml_tensor * nrm   = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * gated = ggml_mul(ctx, nrm, ggml_sigmoid(ctx, z4));
+        ggml_tensor * flat  = ggml_reshape_2d(ctx, gated, d*H, n_tokens);
+        ggml_tensor * out;
+        if (mm) {
+            ggml_tensor * wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, d*H, 64);
+            ggml_set_name(wo, "ssm_out");
+            out = ggml_mul_mat(ctx, wo, flat);
+        } else {
+            out = ggml_scale(ctx, flat, 0.5f);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the qwen4exp GDN convolution step (concat with the state, state update, ssm_conv + silu) and the q/k l2 norms,
 // fused for 1..8 tokens; the output holds the new state, both norms and the v part of the silu output
 struct test_qwen4_gdn_conv : public test_case {
@@ -14049,6 +14098,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
+        test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true));
+        test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
     }
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
