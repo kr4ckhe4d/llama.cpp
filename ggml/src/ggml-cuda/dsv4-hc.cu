@@ -413,7 +413,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 //   RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT (down+inject, q8_0) -> SCALE -> VIEW -> SILU
 //   -> MUL_MAT (up, q8_0) -> RESHAPE -> DSV4_HC_PRE (gated)
 // The separate path launches 8 kernels (two of them quantize_q8_1) per mix, 80 mixes a token.
-// Kernel 1: gamma*x into shared memory and the per-stream sums of squares in one pass, the down+inject rows with
+// Kernel 1 (1024 threads, 8 rows a block): gamma*x into shared memory and the per-stream sums of squares in one pass, the down+inject rows with
 //           1/rms applied per q8_0 block, the 1/hc scale. Writes the normalized streams (each block a slice, for
 //           hc_pre) and the scaled down+inject rows (the inject rows are read later by the combine).
 // Kernel 2: silu of the down rows, the up rows (each warp 2 embedding columns x hc streams), hc_pre in the warp.
@@ -422,8 +422,6 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
 static constexpr int HC_MIX_THREADS   = 256;
 static constexpr int HC_MIX_WARPS     = HC_MIX_THREADS / 32;
-static constexpr int HC_MIX_DOWN_ROWS = 2;                                  // down rows per block
-static constexpr int HC_MIX_DOWN_WPR  = HC_MIX_WARPS / HC_MIX_DOWN_ROWS;    // warps per down row
 static_assert(HC_MIX_EPB % HC_MIX_WARPS == 0 && HC_MIX_NHC == DSV4_HC, "hc mix block layout");
 
 // Each lane takes 8 of the 32 int8 of a q8_0 block (part q of 4). The weights of a lane are loaded into registers
@@ -471,8 +469,11 @@ static __device__ __forceinline__ void hc_mix_get8(const nv_bfloat16 * p, float 
 // EPT = n_embd / HC_MIX_THREADS: elements of each stream per thread in the norm pass (compile time, so x and gamma
 // are loaded into registers in one batch). Loads complete in order (vmcnt), so the loads used first are issued first:
 // x and gamma, then the weights, which arrive while the norm is computed.
-template <int T, int EPT>
-static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
+static constexpr int HC_MIX_DOWN_THREADS = 1024;
+static constexpr int HC_MIX_DOWN_ROWS    = 8;
+
+template <int T, int NE, int NT, int ROWS>
+static __global__ void __launch_bounds__(NT) qwen4_hc_mix_down(
         const float * __restrict__ x, const int64_t sx1, const int64_t sx2,
         const float * __restrict__ wn, const int64_t swn1,
         const block_q8_0 * __restrict__ wd, const int64_t swd1, const int nrows,
@@ -480,12 +481,15 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
         float * __restrict__ lo, const int64_t slo1,
         const float eps, const float scale) {
     constexpr int HC     = DSV4_HC;
-    constexpr int n_embd = EPT*HC_MIX_THREADS;
+    constexpr int NW     = NT / 32;                       // warps per block
+    constexpr int WPR = NW / ROWS;  // warps per down row
+    constexpr int n_embd = NE;
+    constexpr int EPT    = (NE + NT - 1) / NT;            // elements of each stream per thread
     constexpr int K      = HC*n_embd;
     using xs_t = typename hc_mix_xs_type<T>::type;
     extern __shared__ char hc_mix_smem[];
     xs_t * xs = (xs_t *) hc_mix_smem;   // [T][K]
-    __shared__ float red[HC_MIX_WARPS][T*HC];
+    __shared__ float red[NW][T*HC];
     __shared__ float inv[T*HC];
 
     ggml_cuda_pdl_lc();
@@ -495,30 +499,32 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
     const int lane = tid % 32;
     const int warp = tid / 32;
 
-    // 0a. x and gamma of this thread: e = tid + i*HC_MIX_THREADS
+    // 0a. x and gamma of this thread: e = tid + i*NT
     float xr[T][HC][EPT];
     float gr[HC][EPT];
 #pragma unroll
     for (int h = 0; h < HC; ++h) {
 #pragma unroll
         for (int i = 0; i < EPT; ++i) {
-            const int e = tid + i*HC_MIX_THREADS;
+            const int e = tid + i*NT;
+            if (NE % NT == 0 || e < NE) {
 #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                xr[t][h][i] = x[e + h*sx1 + t*sx2];
+                for (int t = 0; t < T; ++t) {
+                    xr[t][h][i] = x[e + h*sx1 + t*sx2];
+                }
+                gr[h][i] = wn[e + h*swn1];
             }
-            gr[h][i] = wn[e + h*swn1];
         }
     }
 
-    // 0b. this lane's weights: HC_MIX_DOWN_WPR warps per row, 4 lanes per q8_0 block, 8 blocks per warp step
-    const int  row    = blockIdx.x*HC_MIX_DOWN_ROWS + warp / HC_MIX_DOWN_WPR;
-    const int  wr     = warp % HC_MIX_DOWN_WPR;
+    // 0b. this lane's weights: WPR warps per row, 4 lanes per q8_0 block, 8 blocks per warp step
+    const int  row    = blockIdx.x*ROWS + warp / WPR;
+    const int  wr     = warp % WPR;
     const int  q      = lane % 4;
     constexpr int nb  = K / QK8_0;
     constexpr int nbh = n_embd / QK8_0;   // blocks per stream
     const int  ib0    = wr*8 + lane/4;
-    constexpr int stride = HC_MIX_DOWN_WPR*8;
+    constexpr int stride = WPR*8;
     constexpr int NJ     = (nb + stride - 1) / stride;
     hc_mix_wpart wp[NJ];
 #pragma unroll
@@ -537,9 +543,11 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
             float s = 0.0f;
 #pragma unroll
             for (int i = 0; i < EPT; ++i) {
-                const float v = xr[t][h][i];
-                s += v*v;
-                xs[t*K + h*n_embd + tid + i*HC_MIX_THREADS] = ggml_cuda_cast<xs_t>(v*gr[h][i]);
+                if (NE % NT == 0 || tid + i*NT < NE) {
+                    const float v = xr[t][h][i];
+                    s += v*v;
+                    xs[t*K + h*n_embd + tid + i*NT] = ggml_cuda_cast<xs_t>(v*gr[h][i]);
+                }
             }
             s = warp_reduce_sum<32>(s);
             if (lane == 0) {
@@ -551,7 +559,7 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
     if (tid < T*HC) {
         float s = 0.0f;
 #pragma unroll
-        for (int w = 0; w < HC_MIX_WARPS; ++w) {
+        for (int w = 0; w < NW; ++w) {
             s += red[w][tid];
         }
         inv[tid] = rsqrtf(s / n_embd + eps);
@@ -560,7 +568,7 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
 
     // 2. this block's slice of the normalized streams (f32, read by hc_pre in the second kernel)
     const int chunk = (K + gridDim.x - 1) / gridDim.x;
-    for (int j = tid; j < T*chunk; j += HC_MIX_THREADS) {
+    for (int j = tid; j < T*chunk; j += NT) {
         const int t = j / chunk;
         const int k = blockIdx.x*chunk + (j - t*chunk);
         if (k < K) {
@@ -611,15 +619,15 @@ static __global__ void __launch_bounds__(HC_MIX_THREADS) qwen4_hc_mix_down(
         }
     }
     __syncthreads();
-    if (tid < HC_MIX_DOWN_ROWS*T) {
+    if (tid < ROWS*T) {
         const int r     = tid / T;
         const int t     = tid % T;
-        const int row_r = blockIdx.x*HC_MIX_DOWN_ROWS + r;
+        const int row_r = blockIdx.x*ROWS + r;
         if (row_r < nrows) {
             float s = 0.0f;
 #pragma unroll
-            for (int w = 0; w < HC_MIX_DOWN_WPR; ++w) {
-                s += red[r*HC_MIX_DOWN_WPR + w][t];
+            for (int w = 0; w < WPR; ++w) {
+                s += red[r*WPR + w][t];
             }
             lo[row_r + t*slo1] = scale*s;
         }
@@ -776,11 +784,15 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     const float pscale = ggml_get_op_params_f32(pre, 0);
 
     const dim3 block_dims(HC_MIX_THREADS, 1, 1);
+    // 1024 threads, 8 rows (4 warps each) a block: every block reads all of x and gamma, so fewer, bigger blocks
+    // cut that L2 traffic (33 blocks: 5.2 / 8.0 us at 1 / 3 tokens cache-warm, against 7.0 / 14.3 with 130 blocks of 256)
     const dim3 grid_down((nrows + HC_MIX_DOWN_ROWS - 1) / HC_MIX_DOWN_ROWS, 1, 1);
+    const dim3 block_down(HC_MIX_DOWN_THREADS, 1, 1);
     const size_t smem = (size_t) T*K*sizeof(typename hc_mix_xs_type<T>::type);
-    auto down_kernel = n_embd == 2048 ? qwen4_hc_mix_down<T, 2048/HC_MIX_THREADS> : qwen4_hc_mix_down<T, 2560/HC_MIX_THREADS>;
+    auto down_kernel = n_embd == 2048 ? qwen4_hc_mix_down<T, 2048, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>
+                                      : qwen4_hc_mix_down<T, 2560, HC_MIX_DOWN_THREADS, HC_MIX_DOWN_ROWS>;
     GGML_ASSERT(n_embd == 2048 || n_embd == 2560);
-    ggml_cuda_kernel_launch(down_kernel, ggml_cuda_kernel_launch_params(grid_down, block_dims, smem, ctx.stream()),
+    ggml_cuda_kernel_launch(down_kernel, ggml_cuda_kernel_launch_params(grid_down, block_down, smem, ctx.stream()),
             (const float *) x->data, (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (x->nb[2]/sizeof(float)),
             (const float *) wn->data, (int64_t) (wn->ne[1] == 1 ? 0 : wn->nb[1]/sizeof(float)),
             (const block_q8_0 *) wd->data, (int64_t) (wd->nb[1]/sizeof(block_q8_0)), nrows,
