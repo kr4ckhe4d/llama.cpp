@@ -5896,6 +5896,49 @@ struct test_qwen4_gdn_out : public test_case {
     }
 };
 
+// the qwen4exp gated attention output: the gate half of q_full (a strided view) through CONT, SIGMOID, MUL with the
+// attention result, then attn_output
+struct test_qwen4_attn_gate : public test_case {
+    const int64_t n_tokens;
+    const bool    mm;   // false: no matmul after it
+
+    test_qwen4_attn_gate(int64_t n_tokens = 1, bool mm = true) : n_tokens(n_tokens), mm(mm) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_ATTN_GATE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_tokens, mm);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 256, H = 16;
+        ggml_tensor * qf = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*d, H, n_tokens);
+        ggml_set_name(qf, "q_full");
+        ggml_tensor * gv = ggml_view_3d(ctx, qf, d, H, n_tokens, qf->nb[1], qf->nb[2], d*sizeof(float));
+        ggml_tensor * gate = ggml_cont_2d(ctx, gv, d*H, n_tokens);
+        ggml_tensor * attn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H, n_tokens);
+        ggml_set_name(attn, "attn");
+        ggml_tensor * gated = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate));
+        ggml_tensor * out;
+        if (mm) {
+            ggml_tensor * wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, d*H, 64);
+            ggml_set_name(wo, "attn_output");
+            out = ggml_mul_mat(ctx, wo, gated);
+        } else {
+            out = ggml_scale(ctx, gated, 0.5f);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the qwen4exp GDN convolution step (concat with the state, state update, ssm_conv + silu) and the q/k l2 norms,
 // fused for 1..8 tokens; the output holds the new state, both norms and the v part of the silu output
 struct test_qwen4_gdn_conv : public test_case {
@@ -14416,6 +14459,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
+        test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, true));
+        test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, false));
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K }) {
         for (int64_t n : { 1, 2, 3, 4, 5 }) {

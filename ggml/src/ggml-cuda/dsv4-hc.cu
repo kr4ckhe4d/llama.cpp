@@ -1405,3 +1405,92 @@ void ggml_cuda_op_qwen4_gdn_out(ggml_backend_cuda_context & ctx, const ggml_tens
             (const float *) z->data, (int64_t) (z->nb[1]/ts), (int64_t) (z->nb[2]/ts), (int64_t) (z->nb[3]/ts), eps,
             (float *) out->data, yq, n_rows);
 }
+
+// ---- Qwen4 attention output gate ----
+// gated attention: CONT(view of the gate half of Qcur_full) UNARY(SIGMOID) MUL(attn, sig) -- cpy_scalar and
+// unary_gated_op_kernel<op_sigmoid>, then attn_output's mul_mat_vec_q quantizes the result with quantize_q8_1. Here a
+// thread per 4 values does all three with the same arithmetic and writes the q8_1 copy to a q8_1 cache slot (yq,
+// nullptr if none).
+static constexpr int ATTN_GATE_THREADS = 256;
+
+static __global__ void __launch_bounds__(ATTN_GATE_THREADS) qwen4_attn_gate(
+        const float * g, const int64_t gs1, const int64_t gs2, const int ne0, const int C,
+        const float * a, const int64_t as1, float * dst, block_q8_1 * yq, const int n4) {
+    ggml_cuda_pdl_lc();
+    const int f = blockIdx.x*ATTN_GATE_THREADS + threadIdx.x;
+    if (f >= n4) {
+        return;   // whole q8_1 blocks (8 threads) only, C % 32 == 0
+    }
+    const int t = f / (C/4);
+    const int c = (f - t*(C/4))*4;
+    const int h = c / ne0;
+    const int e = c - h*ne0;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 gg = *(const float4 *) (g + t*gs2 + h*gs1 + e);
+    const float4 aa = *(const float4 *) (a + t*as1 + c);
+    float4 o;
+    o.x = (1.0f / (1.0f + expf(-gg.x))) * aa.x;
+    o.y = (1.0f / (1.0f + expf(-gg.y))) * aa.y;
+    o.z = (1.0f / (1.0f + expf(-gg.z))) * aa.z;
+    o.w = (1.0f / (1.0f + expf(-gg.w))) * aa.w;
+    *(float4 *) (dst + (int64_t) t*C + c) = o;
+
+    if (yq == nullptr) {
+        return;
+    }
+    // quantize_q8_1 as in qwen4_gdn_out_gate: a block of 32 values is 8 threads
+    float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, off, 32));
+    }
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(o.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(o.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(o.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(o.w / d);
+    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        sum += ggml_cuda_shfl_xor(sum, off, 32);
+    }
+    const int    k  = t*C + c;
+    block_q8_1 * yb = yq + k/QK8_1;
+    char4 qv;
+    qv.x = q0;
+    qv.y = q1;
+    qv.z = q2;
+    qv.w = q3;
+    *((char4 *) (yb->qs + k % QK8_1)) = qv;
+    if (k % QK8_1 == 0) {
+        yb->ds = make_half2(d, d * sum);
+    }
+}
+
+void ggml_cuda_op_qwen4_attn_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * cont, const ggml_tensor * sig,
+        ggml_tensor * mul, const ggml_tensor * mm_src1) {
+    GGML_UNUSED(sig);
+    const ggml_tensor * g = cont->src[0];
+    const ggml_tensor * a = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const int     ne0 = (int) g->ne[0];
+    const int     C   = (int) (g->ne[0]*g->ne[1]);
+    const int     T   = (int) g->ne[2];
+    const int64_t ts  = sizeof(float);
+    cudaStream_t  stream = ctx.stream();
+
+    block_q8_1 * yq = nullptr;
+    if (mm_src1) {
+        // the matmul's input is mul itself or a reshape of it: [C, T], no row padding, so the layout is the same
+        GGML_ASSERT(mm_src1->ne[0] == C && C % MATRIX_ROW_PADDING == 0);
+        const size_t size = (size_t) ggml_nrows(mm_src1) * C/QK8_1 * sizeof(block_q8_1);
+        yq = (block_q8_1 *) ctx.q8_1_cache.reserve(mm_src1, C, size, stream);
+    }
+    const int n4 = C*T/4;
+    ggml_cuda_kernel_launch(qwen4_attn_gate,
+            ggml_cuda_kernel_launch_params(dim3((n4 + ATTN_GATE_THREADS - 1) / ATTN_GATE_THREADS, 1, 1),
+                                           dim3(ATTN_GATE_THREADS, 1, 1), 0, stream),
+            (const float *) g->data, (int64_t) (g->nb[1]/ts), (int64_t) (g->nb[2]/ts), ne0, C,
+            (const float *) a->data, (int64_t) (C), (float *) mul->data, yq, n4);
+}

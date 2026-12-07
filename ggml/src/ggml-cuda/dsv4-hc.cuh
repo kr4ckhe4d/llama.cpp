@@ -52,6 +52,10 @@ void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_
 
 // the GDN layer's gated norm, MUL(MUL(RMS_NORM(x), w), SIGMOID(z)), as one kernel, bit-identical; with mm_src1 (the
 // next matmul's input, a reshape of out) it also writes the q8_1 copy of out into a q8_1 cache slot for that matmul
+// CONT(gate view) SIGMOID MUL(attn, sig) of a gated attention layer; mm_src1: the following matmul's input, or nullptr
+void ggml_cuda_op_qwen4_attn_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * cont, const ggml_tensor * sig,
+        ggml_tensor * mul, const ggml_tensor * mm_src1);
+
 void ggml_cuda_op_qwen4_gdn_out(ggml_backend_cuda_context & ctx, const ggml_tensor * rn, const ggml_tensor * mw,
         const ggml_tensor * sig, ggml_tensor * out, const ggml_tensor * mm_src1);
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node

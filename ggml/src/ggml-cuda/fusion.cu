@@ -3564,6 +3564,68 @@ static bool gdn_conv_fusion_enabled() {
 }
 
 // GGML_CUDA_FUSE_GDN_OUT=0 turns off the GDN output fusion (gated norm, with the q8_1 copy for ssm_out)
+static bool attn_gate_fusion_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_ATTN_GATE"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// qwen4exp gated attention output: CONT(view of the gate half of Qcur_full, [ne0, heads, T]) UNARY(SIGMOID) MUL(attn,
+// sig), then, after views, the attn_output MUL_MAT reading the result (mm = -1 if not found)
+struct qwen4_attn_gate_match {
+    int mm;
+};
+
+static bool ggml_cuda_match_qwen4_attn_gate(const ggml_cgraph * cgraph, int i, qwen4_attn_gate_match & m) {
+    const int n = cgraph->n_nodes;
+    if (i + 2 >= n) {
+        return false;
+    }
+    const ggml_tensor * cont = cgraph->nodes[i];
+    const ggml_tensor * sig  = cgraph->nodes[i + 1];
+    const ggml_tensor * mul  = cgraph->nodes[i + 2];
+    if (cont->op != GGML_OP_CONT || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            sig->src[0] != cont || mul->op != GGML_OP_MUL || (mul->src[0] != sig && mul->src[1] != sig)) {
+        return false;
+    }
+    const ggml_tensor * g = cont->src[0];
+    const ggml_tensor * a = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+    const int64_t C = g->ne[0]*g->ne[1];
+    if (g->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+            mul->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || a == sig ||
+            g->ne[3] != 1 || g->nb[0] != sizeof(float) || g->ne[0] % 4 != 0 || g->nb[1] % 16 != 0 || g->nb[2] % 16 != 0 ||
+            !ggml_cuda_is_aligned(g, 16) || g->nb[1] < g->ne[0]*(int64_t) sizeof(float) || C % QK8_1 != 0 ||
+            g->ne[2] > SHEXP_GATE_MAX_T || C*g->ne[2] > INT_MAX/2 ||
+            !ggml_is_contiguous(cont) || !ggml_is_contiguous(sig) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(a) ||
+            !ggml_are_same_shape(a, cont) || !ggml_are_same_shape(mul, cont) || a->ne[0] != C ||
+            (uintptr_t) a->data % 16 != 0 || (uintptr_t) mul->data % 16 != 0 ||
+            ggml_cuda_ranges_overlap(mul, g) || ggml_cuda_ranges_overlap(mul, a)) {
+        return false;
+    }
+    const ggml_op ops[] = { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL };
+    const int idxs[] = { i, i + 1, i + 2 };
+    const int out    = i + 2;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, &out, 1)) {
+        return false;
+    }
+    m.mm = -1;
+    for (int k = i + 3; k < n && k < i + 6; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t->op == GGML_OP_MUL_MAT) {
+            const ggml_tensor * b = t->src[1];
+            if ((b == mul || b->view_src == mul) && b->data == mul->data && b->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(b) && ggml_nelements(b) == ggml_nelements(mul) && b->ne[2] == 1 && b->ne[3] == 1 &&
+                    b->ne[0] == C && C % MATRIX_ROW_PADDING == 0 && ggml_is_quantized(t->src[0]->type)) {
+                m.mm = k;
+            }
+            break;
+        }
+        if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+    }
+    return true;
+}
+
 static bool gdn_out_fusion_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_OUT"); return !(e && e[0] == '0'); }();
     return on;
@@ -3982,6 +4044,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     }
                     break;
                 }
+            }
+        }
+        if (node->op == GGML_OP_CONT && attn_gate_fusion_enabled()) {
+            qwen4_attn_gate_match m;
+            if (ggml_cuda_match_qwen4_attn_gate(cgraph, i, m)) {
+                ggml_cuda_op_qwen4_attn_gate(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                        m.mm >= 0 ? cgraph->nodes[m.mm]->src[1] : nullptr);
+                return 2;
             }
         }
         if (node->op == GGML_OP_RMS_NORM && gdn_out_fusion_enabled()) {
