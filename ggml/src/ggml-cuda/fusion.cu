@@ -3570,7 +3570,7 @@ static bool ggml_cuda_match_qwen4_attn_gate(const ggml_cgraph * cgraph, int i, q
     if (g->type != GGML_TYPE_F32 || cont->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
             mul->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || a == sig ||
             g->ne[3] != 1 || g->nb[0] != sizeof(float) || g->ne[0] % 4 != 0 || g->nb[1] % 16 != 0 || g->nb[2] % 16 != 0 ||
-            !ggml_cuda_is_aligned(g, 16) || g->nb[1] < g->ne[0]*(int64_t) sizeof(float) || C % QK8_1 != 0 ||
+            !ggml_cuda_is_aligned(g, 16) || g->nb[1] < (size_t) g->ne[0]*sizeof(float) || C % QK8_1 != 0 ||
             g->ne[2] > SHEXP_GATE_MAX_T || C*g->ne[2] > INT_MAX/2 ||
             !ggml_is_contiguous(cont) || !ggml_is_contiguous(sig) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(a) ||
             !ggml_are_same_shape(a, cont) || !ggml_are_same_shape(mul, cont) || a->ne[0] != C ||
@@ -3986,7 +3986,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         // concat, the nodes in between (if any compute) run in order, and the kernel is launched at the SSM_CONV (or
         // the CONT before it); with nothing to run in between, it is launched at the concat
         if (gdn_conv_fusion_enabled(cuda_ctx->device)) {
-            qwen4_gdn_conv_match m;
+            qwen4_gdn_conv_match m = {};
             auto launch = [&](int ci) {
                 const int s = m.conv;
                 ggml_cuda_op_qwen4_gdn_conv_qk(*cuda_ctx, cgraph->nodes[ci], cgraph->nodes[m.cpy], cgraph->nodes[s],

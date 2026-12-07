@@ -1118,7 +1118,9 @@ static __global__ void __launch_bounds__(128) qwen4_kpool_update(
             // Without the barrier hipcc folds the f16 conversion into the fma (v_fma_mixlo_f16, one rounding).
             float y0 = __fmaf_rn(x0, cos_theta, -__fmul_rn(x1, sin_theta));
             float y1 = __fmaf_rn(x1, cos_theta,  __fmul_rn(x0, sin_theta));
+#if defined(GGML_USE_HIP)
             asm volatile("" : "+v"(y0), "+v"(y1));
+#endif // defined(GGML_USE_HIP)
             dst[i0/2 + n_offs/2 + 0]        = ggml_cuda_cast<half>(y0);
             dst[i0/2 + n_offs/2 + n_dims/2] = ggml_cuda_cast<half>(y1);
         }

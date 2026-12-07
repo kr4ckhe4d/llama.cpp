@@ -6054,9 +6054,12 @@ struct test_qwen4_hc_mix : public test_case {
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        // q8-rounded activations as the reference, rounded from gamma*x: 1e-7 .. 5e-6 seen. With a Q6_K up the CPU
-        // rounds that matmul's input as q8_K, not q8_1: the unfused GPU path is 1e-4 .. 8e-4 from it as well
-        return wtype_up == GGML_TYPE_Q6_K ? 2e-3 : 1e-4;
+        // pre alone: within 1.6e-5 of the CPU (20 runs a case). The fused kernels sum in another order (int8 dot
+        // products), so pre differs from the unfused path in the last bits; with mm a Q8_0 matmul rounds pre to int8,
+        // which takes that to 3e-5 typically and 1.5e-4 at most (the unfused path: 3e-5 at most): 5e-4, as test_mul_mat
+        // allows any quantized matmul. With a Q6_K up the CPU rounds that matmul's input as q8_K, not q8_1: the unfused
+        // GPU path is up to 2e-4 (8.9e-4 with mm) from it as well, the fused one 1.2e-3 with mm
+        return wtype_up == GGML_TYPE_Q6_K ? 2e-3 : mm ? 5e-4 : 1e-4;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {

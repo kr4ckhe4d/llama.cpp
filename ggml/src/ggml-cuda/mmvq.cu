@@ -2111,7 +2111,9 @@ static __global__ void __launch_bounds__(MOE9_RED_THREADS) qwen4_moe9_reduce(
             sum += (ot[(int64_t) e*n + i] * scale) * wts[e];
         }
         {
+#if defined(GGML_USE_HIP)   // the multiply rounded on its own, as the unfused MUL then ADD (the kernel runs on RDNA4 only)
 #pragma clang fp contract(off)
+#endif // defined(GGML_USE_HIP)
             const float gated = ot[(int64_t) n_used*n + i] * g;
             dst[i + t*sd1] = sum + gated;
         }

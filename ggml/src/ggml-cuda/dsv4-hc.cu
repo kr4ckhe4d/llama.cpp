@@ -836,7 +836,12 @@ static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
             if (c < n_lo) {
                 const float amax = sv[t*LPT + i];
                 const float d    = amax / 127.0f;
-                lq[t][c] = (int8_t) (amax == 0.0f ? 0.0f : roundf(lv[t][i] * __builtin_amdgcn_rcpf(d)));
+#if defined(GGML_USE_HIP)
+                const float r = __builtin_amdgcn_rcpf(d);   // the hardware reciprocal (v_rcp_f32), not a full division
+#else
+                const float r = 1.0f / d;
+#endif // defined(GGML_USE_HIP)
+                lq[t][c] = (int8_t) (amax == 0.0f ? 0.0f : roundf(lv[t][i] * r));
                 if (lane == 0) {
                     ld[t][c/QK8_0] = __half2float(__float2half(d));
                 }
@@ -1082,7 +1087,9 @@ static __global__ void __launch_bounds__(SHEXP_GATE_THREADS) qwen4_shexp_gate_ad
     const float g = gate;
 
     for (int i = tid; i < n; i += SHEXP_GATE_THREADS) {
+#if defined(GGML_USE_HIP)   // the multiply rounded on its own, as the unfused MUL then ADD (the kernel runs on RDNA4 only)
 #pragma clang fp contract(off)
+#endif // defined(GGML_USE_HIP)
         const float gated = shexp[i + t*ssh1] * g;
         dst[i + t*sd1] = moe[i + t*smoe1] + gated;
     }
