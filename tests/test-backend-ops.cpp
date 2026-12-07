@@ -5623,12 +5623,14 @@ struct test_qwen4_moe9 : public test_case {
     const ggml_type type_routed;
     const ggml_type type_shared;
     const int64_t n_embd, n_ff, n_expert, n_used, n_tokens;
+    const ggml_type type_down;   // routed down; GGML_TYPE_COUNT: type_routed
     ggml_tensor * ids = nullptr;
 
     test_qwen4_moe9(ggml_type type_routed = GGML_TYPE_Q6_K, ggml_type type_shared = GGML_TYPE_Q8_0, int64_t n_embd = 2048,
-            int64_t n_ff = 512, int64_t n_expert = 32, int64_t n_used = 8, int64_t n_tokens = 1)
+            int64_t n_ff = 512, int64_t n_expert = 32, int64_t n_used = 8, int64_t n_tokens = 1,
+            ggml_type type_down = GGML_TYPE_COUNT)
         : type_routed(type_routed), type_shared(type_shared), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert),
-          n_used(n_used), n_tokens(n_tokens) {}
+          n_used(n_used), n_tokens(n_tokens), type_down(type_down) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5636,7 +5638,8 @@ struct test_qwen4_moe9 : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type_routed, type_shared, n_embd, n_ff, n_expert, n_used, n_tokens);
+        std::string v = VARS_TO_STR7(type_routed, type_shared, n_embd, n_ff, n_expert, n_used, n_tokens);
+        return type_down == GGML_TYPE_COUNT ? v : v + "," + VAR_TO_STR(type_down);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5670,7 +5673,7 @@ struct test_qwen4_moe9 : public test_case {
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
         ggml_tensor * gate_w  = ggml_new_tensor_3d(ctx, type_routed, n_embd, n_ff, n_expert);
         ggml_tensor * up_w    = ggml_new_tensor_3d(ctx, type_routed, n_embd, n_ff, n_expert);
-        ggml_tensor * down_w  = ggml_new_tensor_3d(ctx, type_routed, n_ff, n_embd, n_expert);
+        ggml_tensor * down_w  = ggml_new_tensor_3d(ctx, type_down == GGML_TYPE_COUNT ? type_routed : type_down, n_ff, n_embd, n_expert);
         ggml_tensor * sgate_w = ggml_new_tensor_2d(ctx, type_shared, n_embd, n_ff);
         ggml_tensor * sup_w   = ggml_new_tensor_2d(ctx, type_shared, n_embd, n_ff);
         ggml_tensor * sdown_w = ggml_new_tensor_2d(ctx, type_shared, n_ff, n_embd);
@@ -6032,10 +6035,11 @@ struct test_qwen4_hc_mix : public test_case {
     const int64_t   n_lo;
     const int64_t   n_tokens;
     const bool      mm;   // pre feeds an f32 matmul (the MoE router) and then a Q8_0 one (the fused kernel writes its q8_1 input)
+    const ggml_type wtype_up;   // GGML_TYPE_COUNT: wtype (unsloth's IQ4_XS / IQ2_M quants have a Q6_K up)
 
     test_qwen4_hc_mix(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1,
-                      bool mm = false)
-        : wtype(wtype), n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), mm(mm) {}
+                      bool mm = false, ggml_type wtype_up = GGML_TYPE_COUNT)
+        : wtype(wtype), n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), mm(mm), wtype_up(wtype_up) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6043,13 +6047,16 @@ struct test_qwen4_hc_mix : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(wtype, n_embd, n_lo, n_tokens, mm);
+        std::string v = VARS_TO_STR5(wtype, n_embd, n_lo, n_tokens, mm);
+        return wtype_up == GGML_TYPE_COUNT ? v : v + "," + VAR_TO_STR(wtype_up);
     }
 
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        return 1e-4;  // q8-rounded activations as the reference, rounded from gamma*x: 1e-7 .. 5e-6 seen
+        // q8-rounded activations as the reference, rounded from gamma*x: 1e-7 .. 5e-6 seen. With a Q6_K up the CPU
+        // rounds that matmul's input as q8_K, not q8_1: the unfused GPU path is 1e-4 .. 8e-4 from it as well
+        return wtype_up == GGML_TYPE_Q6_K ? 2e-3 : 1e-4;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6058,7 +6065,7 @@ struct test_qwen4_hc_mix : public test_case {
         ggml_set_name(x, "x");
         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_tensor * w_di   = ggml_new_tensor_2d(ctx, wtype, hc*n_embd, n_lo + hc);
-        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, wtype, n_lo, hc*n_embd);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, wtype_up == GGML_TYPE_COUNT ? wtype : wtype_up, n_lo, hc*n_embd);
 
         ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
         xn = ggml_reshape_2d(ctx, xn, hc*n_embd, n_tokens);
@@ -14416,6 +14423,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 2));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 3));
     test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2560, 128, 4));
+    for (int64_t t : { 1, 2, 3, 4 }) {   // Q6_K up (4: not fused)
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, t, false, GGML_TYPE_Q6_K));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0, 2048, 256, t, true,  GGML_TYPE_Q6_K));
+    }
     // Qwen4 QSA attention: 2 KV heads, 8 query heads each, head size 256, 2,051 kept positions (sparse path from 8K)
     for (int64_t kv : { 8192, 16384, 40960 }) {
         for (int64_t nb : { 1, 2, 3, 4, 6 }) {
@@ -14453,6 +14464,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 512, 32, 8, t));
     }
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 3));
+    // the unsloth Q4/Q5/IQ4 mixes: gate/up and down of different types
+    for (auto [gu, dn] : std::initializer_list<std::pair<ggml_type, ggml_type>>{
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }, { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K }, { GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K } }) {
+        for (int64_t t : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_qwen4_moe9(gu, GGML_TYPE_Q8_0, 2048, 512, 32, 8, t, dn));
+        }
+    }
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_IQ3_S, GGML_TYPE_Q8_0, 2048, 512, 32, 8, 1, GGML_TYPE_Q4_K));  // IQ3_S: not fused
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, 32, 8, 1));  // same type: not fused
     for (int64_t t : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         for (bool rollback : { false, true }) {

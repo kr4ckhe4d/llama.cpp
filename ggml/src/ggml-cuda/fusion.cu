@@ -3024,7 +3024,9 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     const int64_t K = E*HC_MIX_NHC;
 
     if (x->type != GGML_TYPE_F32 || wn->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
-        pre->type != GGML_TYPE_F32 || wd->type != GGML_TYPE_Q8_0 || wu->type != GGML_TYPE_Q8_0) {
+        pre->type != GGML_TYPE_F32 || wd->type != GGML_TYPE_Q8_0 ||
+        // up: Q8_0, or Q6_K rows of one block (unsloth's IQ4_XS and IQ2_M quants)
+        !(wu->type == GGML_TYPE_Q8_0 || (wu->type == GGML_TYPE_Q6_K && wu->ne[0] == QK_K))) {
         return false;
     }
     if (x->ne[1] != HC_MIX_NHC || x->ne[3] != 1 || T < 1 || T > HC_MIX_MAX_T || (E != 2048 && E != 2560) ||
@@ -3039,7 +3041,7 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     if (wd->ne[0] != K || wd->ne[1] < n_lo || down->ne[1] != T || vw->view_offs != 0 || vw->ne[1] != T ||
         vw->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float) || (n_lo != 128 && n_lo != 256 && n_lo != 512) ||
         wu->ne[0] != n_lo || wu->ne[1] != K || up->ne[1] != T || pre->ne[0] != E || pre->ne[1] != T ||
-        pre->nb[0] != sizeof(float) || wd->nb[0] != sizeof(block_q8_0) || wu->nb[0] != sizeof(block_q8_0)) {
+        pre->nb[0] != sizeof(float) || wd->nb[0] != sizeof(block_q8_0) || wu->nb[0] != ggml_type_size(wu->type)) {
         return false;
     }
     // the down kernel reads x and gamma as float4
@@ -3473,7 +3475,7 @@ static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc
     if (gate->src[1] != x || gate->src[2] != ids || down->src[1] != glu || down->src[2] != ids ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[1] != 1 || x->ne[3] != 1 ||
             ids->type != GGML_TYPE_I32 || ids->ne[1] != x->ne[2] || ids->ne[0] > 8 ||
-            uw->type != gw->type || uw->type != dw->type || !ggml_are_same_stride(uw, gw) || !ggml_are_same_shape(uw, gw) ||
+            uw->type != gw->type || !ggml_are_same_stride(uw, gw) || !ggml_are_same_shape(uw, gw) ||
             !ggml_is_contiguous(uw) || !ggml_is_contiguous(dw) || uw->ne[3] != 1 || dw->ne[3] != 1 ||
             dw->ne[0] != uw->ne[1] || dw->ne[1] != uw->ne[0] || dw->ne[2] != uw->ne[2] ||
             uw->op != GGML_OP_NONE || dw->op != GGML_OP_NONE || gw->op != GGML_OP_NONE ||
@@ -3518,7 +3520,7 @@ static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc
             suw->op != GGML_OP_NONE || sgw->op != GGML_OP_NONE || sdw->op != GGML_OP_NONE) {
         return false;
     }
-    if (!ggml_cuda_qwen4_moe9_supported(cc, uw->type, suw->type, n_embd, n_ff, (int) T)) {
+    if (!ggml_cuda_qwen4_moe9_supported(cc, uw->type, dw->type, suw->type, n_embd, n_ff, (int) T)) {
         return false;
     }
 

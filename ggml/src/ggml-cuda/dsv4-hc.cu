@@ -446,6 +446,38 @@ static __device__ __forceinline__ float hc_mix_d(const hc_mix_wpart & w) {
     return __half2float(__ushort_as_half((unsigned short) w.dh));
 }
 
+// the same 8 weights from a Q6_K row of 256 (one block; some smaller unsloth quants store the hyper-connection up
+// matmul so): lane l holds values 8l..8l+7 as int8 (q6 - 32), all in scale group l/2
+struct hc_mix_wpart6 {
+    uint32_t q[2];
+    uint32_t dh;     // f16 d, raw
+    int32_t  sc;     // the group's int8 scale
+};
+
+static __device__ __forceinline__ hc_mix_wpart6 hc_mix_load_part6(const block_q6_K * b, int lane) {
+    const int half    = lane / 16;
+    const int quarter = (lane % 16) / 4;
+    const int l0      = 8*(lane % 4);
+    const uint16_t * pl = (const uint16_t *) (b->ql + half*64 + (quarter & 1)*32 + l0);   // blocks are 2-byte aligned
+    const uint16_t * ph = (const uint16_t *) (b->qh + half*32 + l0);
+    const int sl = quarter >= 2 ? 4 : 0;
+    const int sh = 2*quarter;
+    hc_mix_wpart6 r;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t vl = (uint32_t) pl[2*k] | ((uint32_t) pl[2*k + 1] << 16);
+        const uint32_t vh = (uint32_t) ph[2*k] | ((uint32_t) ph[2*k + 1] << 16);
+        r.q[k] = (uint32_t) __vsubss4((int) (((vl >> sl) & 0x0F0F0F0F) | (((vh >> sh) & 0x03030303) << 4)), 0x20202020);
+    }
+    r.dh = *(const uint16_t *) &b->d;
+    r.sc = b->scales[lane / 2];
+    return r;
+}
+
+static __device__ __forceinline__ float hc_mix_d(const hc_mix_wpart6 & w) {
+    return __half2float(__ushort_as_half((unsigned short) w.dh)) * (float) w.sc;
+}
+
 // N independent warp reductions, one butterfly level at a time: each level's shuffles (ds_bpermute on RDNA) are issued
 // together, so N reductions cost about one reduction's latency, not N
 template <int N, bool is_max>
@@ -717,10 +749,10 @@ static constexpr int HC_MIX_UP_EPW  = HC_MIX_EPB / HC_MIX_UP_WARPS;   // embeddi
 static_assert(HC_MIX_EPB == QK8_1 && HC_MIX_UP_EPW == 2, "hc mix up layout");
 static constexpr int HC_MIX_UP_RPW  = HC_MIX_UP_EPW*DSV4_HC;       // rows per warp
 
-template <int T, int NLO>
+template <int T, int NLO, ggml_type WT = GGML_TYPE_Q8_0>
 static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
         const float * __restrict__ lo, const int64_t slo1,
-        const block_q8_0 * __restrict__ wu, const int64_t swu1,
+        const void * __restrict__ wu_v, const int64_t swu1,
         const float * __restrict__ xn, const int64_t sxn1,
         float * __restrict__ dst, const int64_t sd1,
         const int n_embd, const float pre_scale, block_q8_1 * __restrict__ yq,
@@ -729,6 +761,7 @@ static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
     constexpr int n_lo = NLO;
     constexpr int nb   = NLO / QK8_0;                 // q8_0 blocks per up row
     constexpr int MAXB = (nb + 7) / 8;                // per lane (4 lanes a block, 8 blocks a warp step)
+    static_assert(WT == GGML_TYPE_Q8_0 || (WT == GGML_TYPE_Q6_K && NLO == QK_K), "hc mix up: Q8_0, or Q6_K rows of 256");
     __shared__ __align__(16) int8_t lq[T][NLO];       // silu of the down rows as q8_1 would hold it
     __shared__ float ld[T][NLO/QK8_0];
     __shared__ float po[T][HC_MIX_EPB];               // pre for the q8_1 copy
@@ -758,13 +791,18 @@ static __global__ void __launch_bounds__(HC_MIX_UP_THREADS) qwen4_hc_mix_up_pre(
     // weights of this lane: rows h*n_embd + e for the warp's columns e and all streams h. No branches around the
     // loads (the compiler waited for each load inside one): lanes past the last block (n_lo < 256) load the last
     // block again and their sums are zeroed
-    hc_mix_wpart wp[HC_MIX_UP_RPW][MAXB];
+    std::conditional_t<WT == GGML_TYPE_Q8_0, hc_mix_wpart, hc_mix_wpart6> wp[HC_MIX_UP_RPW][MAXB];
 #pragma unroll
     for (int r = 0; r < HC_MIX_UP_RPW; ++r) {
-        const block_q8_0 * wrow = wu + (int64_t) ((r % HC)*n_embd + e0 + r / HC)*swu1;
+        const int64_t row = (int64_t) ((r % HC)*n_embd + e0 + r / HC)*swu1;
+        if constexpr (WT == GGML_TYPE_Q8_0) {
+            const block_q8_0 * wrow = (const block_q8_0 *) wu_v + row;
 #pragma unroll
-        for (int j = 0; j < MAXB; ++j) {
-            wp[r][j] = hc_mix_load_part(wrow + min(lane/4 + 8*j, nb - 1), q);
+            for (int j = 0; j < MAXB; ++j) {
+                wp[r][j] = hc_mix_load_part(wrow + min(lane/4 + 8*j, nb - 1), q);
+            }
+        } else {
+            wp[r][0] = hc_mix_load_part6((const block_q6_K *) wu_v + row, lane);
         }
     }
     // lanes l < EPW*T finish column e0 + l/T of token l%T; their normalized streams (other lanes load a valid copy)
@@ -976,11 +1014,13 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     const dim3 grid_up(n_embd / HC_MIX_EPB, 1, 1);   // HC_MIX_EPB columns per block
     const dim3 block_up(HC_MIX_UP_THREADS, 1, 1);
-    auto up_kernel = n_lo == 128 ? qwen4_hc_mix_up_pre<T, 128> : n_lo == 256 ? qwen4_hc_mix_up_pre<T, 256> : qwen4_hc_mix_up_pre<T, 512>;
     GGML_ASSERT(n_lo == 128 || n_lo == 256 || n_lo == 512);
+    GGML_ASSERT(wu->type == GGML_TYPE_Q8_0 || (wu->type == GGML_TYPE_Q6_K && n_lo == QK_K));
+    auto up_kernel = wu->type == GGML_TYPE_Q6_K ? qwen4_hc_mix_up_pre<T, 256, GGML_TYPE_Q6_K> :
+        n_lo == 128 ? qwen4_hc_mix_up_pre<T, 128> : n_lo == 256 ? qwen4_hc_mix_up_pre<T, 256> : qwen4_hc_mix_up_pre<T, 512>;
     ggml_cuda_kernel_launch(up_kernel, ggml_cuda_kernel_launch_params(grid_up, block_up, 0, ctx.stream()),
             post ? (const float *) lo_d : (const float *) lo->data, post ? slo1 : (int64_t) (lo->nb[1]/sizeof(float)),
-            (const block_q8_0 *) wu->data, (int64_t) (wu->nb[1]/sizeof(block_q8_0)),
+            (const void *) wu->data, (int64_t) (wu->nb[1]/ggml_type_size(wu->type)),
             (const float *) xn, sxn1,
             (float *) pre->data, (int64_t) (pre->nb[1]/sizeof(float)),
             n_embd, pscale, yq, cp);

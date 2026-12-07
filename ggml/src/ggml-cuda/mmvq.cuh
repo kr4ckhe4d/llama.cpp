@@ -19,8 +19,10 @@ void ggml_cuda_op_mul_mat_vec_q(
 
 // Qwen4 MoE block at 1 to 3 tokens, the shared expert run as a 9th expert in 3 launches: routed + shared gate/up/GLU (their
 // q8_1 copies too), routed + shared down, then the weighted sum of the 8 with the sigmoid-gated shared expert.
-// Bit-identical to the unfused nodes. Supported: RDNA4, routed Q6_K, shared Q8_0 (ggml_cuda_qwen4_moe9_supported).
-bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type routed, ggml_type shared, int64_t n_embd, int64_t n_ff, int n_tokens);
+// Bit-identical to the unfused nodes. Supported: RDNA4, shared Q8_0, routed gate/up and down each Q4_K, Q5_K, Q6_K or
+// IQ4_XS, or all three Q8_0 (ggml_cuda_qwen4_moe9_supported).
+bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type gate_up, ggml_type down, ggml_type shared, int64_t n_embd,
+        int64_t n_ff, int n_tokens);
 void ggml_cuda_op_qwen4_moe9(ggml_backend_cuda_context & ctx,
         const ggml_tensor * up_id, const ggml_tensor * gate_w, ggml_glu_op glu_op, const ggml_tensor * down_id,
         const ggml_tensor * weights, const ggml_tensor * sh_up_w, const ggml_tensor * sh_gate_w, const ggml_tensor * sh_down_w,
