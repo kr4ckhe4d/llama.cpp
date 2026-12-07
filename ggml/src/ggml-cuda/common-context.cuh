@@ -182,7 +182,7 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
 // q8_1 copies of matrix-vector inputs, reused when several matmuls read the same input (the routed and the shared
 // experts of a layer, k and v). Valid within one graph compute: cleared at its start, and a slot is dropped when a node
 // writes memory that overlaps its input. Lookups need the same stream, so concurrent streams never share a slot. The
-// slots are allocated before any graph capture and never move. GGML_CUDA_Q8_1_CACHE=0 turns it off.
+// slots are allocated before any graph capture and never move. RDNA4 only (q8_1_cache in GGML_CUDA_RDNA4_OFF).
 struct ggml_cuda_q8_1_cache {
     static constexpr int    N_SLOTS    = 8;
     static constexpr size_t SLOT_BYTES = 256*1024;
@@ -246,17 +246,9 @@ struct ggml_cuda_q8_1_cache {
     bool     enabled = false;
     int      n_valid = 0;
 
-    static bool env_enabled() {
-        static const bool on = [] {
-            const char * e = getenv("GGML_CUDA_Q8_1_CACHE");
-            return e == nullptr || atoi(e) != 0;
-        }();
-        return on;
-    }
-
     // call outside of any stream capture
     void prepare(int dev) {
-        if (!env_enabled()) {
+        if (!ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_Q8_1_CACHE, ggml_cuda_info().devices[dev].cc)) {
             enabled = false;
             return;
         }
