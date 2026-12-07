@@ -2169,6 +2169,27 @@ bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type gate_up, ggml_type down, g
 // mixed Q8_0 channel (for Q8_0 itself a routed channel, as upstream's shared-expert fusion runs it); at 2-3 tokens
 // mul_mat_vec_q_moe, the shared channel with the plain kernel's layout (calc_nwarps warps, so the launch has that many
 // warps per block; the routed blocks leave the extra ones idle)
+template <ggml_type t, int NT>
+static void qwen4_moe9_gate_up_multi(const void * up_w, const ggml_cuda_mm_fusion_args_device & f1, const void * xq,
+        const int32_t * ids, float * h, int64_t n_embd, int64_t n_ff, int nsh, int64_t s01u, int64_t s02u, int64_t s11x,
+        uint32_t ids_stride, cudaStream_t stream) {
+    const uint3 one_fd = init_fastdiv_values(1);
+    constexpr int nw = calc_nwarps(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4);
+    static_assert(nw >= NT && calc_rows_per_block(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4, false, nw) == 2, "moe9 layout");
+    static_assert(nw <= get_mmvq_mmid_max_batch_rdna4(t), "moe9: more warps than the MoE kernel's launch bounds");
+    if constexpr (t == GGML_TYPE_Q8_0) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, true>,
+            ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), dim3(32, NT), 0, stream),
+            up_w, xq, ids, f1, h, (uint32_t) n_embd, one_fd, (uint32_t) n_ff, (uint32_t) s01u, (uint32_t) s11x,
+            (uint32_t) (n_ff*nsh), (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) NT, ids_stride);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, true, GGML_TYPE_Q8_0, NT>,
+            ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), dim3(32, nw), 0, stream),
+            up_w, xq, ids, f1, h, (uint32_t) n_embd, one_fd, (uint32_t) n_ff, (uint32_t) s01u, (uint32_t) s11x,
+            (uint32_t) (n_ff*nsh), (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) NT, ids_stride);
+    }
+}
+
 template <ggml_type t>
 static void qwen4_moe9_gate_up(int T, const void * up_w, const ggml_cuda_mm_fusion_args_device & f1, const void * xq,
         const int32_t * ids, float * h, int64_t n_embd, int64_t n_ff, int nsh, int64_t s01u, int64_t s02u, int64_t s11x,
@@ -2183,31 +2204,29 @@ static void qwen4_moe9_gate_up(int T, const void * up_w, const ggml_cuda_mm_fusi
             (uint32_t) (n_ff*nsh), one_fd, (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, one_fd, 0u, 0u, 0u, ids_stride);
         return;
     }
-    const auto launch = [&]<int NT>() {
-        constexpr int nw = calc_nwarps(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4);
-        static_assert(nw >= NT && calc_rows_per_block(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4, false, nw) == 2, "moe9 layout");
-        static_assert(nw <= get_mmvq_mmid_max_batch_rdna4(t), "moe9: more warps than the MoE kernel's launch bounds");
-        if constexpr (t == GGML_TYPE_Q8_0) {
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, true>,
-                ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), dim3(32, NT), 0, stream),
-                up_w, xq, ids, f1, h, (uint32_t) n_embd, one_fd, (uint32_t) n_ff, (uint32_t) s01u, (uint32_t) s11x,
-                (uint32_t) (n_ff*nsh), (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) NT, ids_stride);
-        } else {
-            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, true, GGML_TYPE_Q8_0, NT>,
-                ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), dim3(32, nw), 0, stream),
-                up_w, xq, ids, f1, h, (uint32_t) n_embd, one_fd, (uint32_t) n_ff, (uint32_t) s01u, (uint32_t) s11x,
-                (uint32_t) (n_ff*nsh), (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) NT, ids_stride);
-        }
-    };
     switch (T) {
-        case 2: launch.template operator()<2>(); break;
-        case 3: launch.template operator()<3>(); break;
+        case 2: qwen4_moe9_gate_up_multi<t, 2>(up_w, f1, xq, ids, h, n_embd, n_ff, nsh, s01u, s02u, s11x, ids_stride, stream); break;
+        case 3: qwen4_moe9_gate_up_multi<t, 3>(up_w, f1, xq, ids, h, n_embd, n_ff, nsh, s01u, s02u, s11x, ids_stride, stream); break;
         default: GGML_ABORT("moe9: %d tokens", T);
     }
 }
 
 // down of the routed experts (type t) with the shared expert as a mixed Q8_0 channel reading q8_1 channel n_used;
 // at 1 token small_k as the unfused down, except for Q8_0
+template <ggml_type t, int NT>
+static void qwen4_moe9_down_multi(const void * down_w, const ggml_cuda_mm_fusion_args_device & f2, const block_q8_1 * hq,
+        const int32_t * ids, float * o, int64_t n_embd, int64_t n_ff, int n_used, int64_t s01d, int64_t s02d,
+        uint32_t ids_stride, cudaStream_t stream) {
+    const int nsh = n_used + 1;
+    constexpr int nw = calc_nwarps(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4);
+    static_assert(nw <= get_mmvq_mmid_max_batch_rdna4(t), "moe9: more warps than the MoE kernel's launch bounds");
+    ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, false, GGML_TYPE_Q8_0, NT>,
+        ggml_cuda_kernel_launch_params(dim3(n_embd/2, nsh), dim3(32, nw), 0, stream),
+        down_w, (const void *) hq, ids, f2, o, (uint32_t) n_ff, init_fastdiv_values(n_used), (uint32_t) n_embd,
+        (uint32_t) s01d, (uint32_t) (nsh*n_ff/QK8_1), (uint32_t) (n_embd*nsh),
+        (uint32_t) s02d, (uint32_t) (n_ff/QK8_1), (uint32_t) n_embd, (uint32_t) NT, ids_stride);
+}
+
 template <ggml_type t>
 static void qwen4_moe9_down(int T, const void * down_w, const ggml_cuda_mm_fusion_args_device & f2, const block_q8_1 * hq,
         const int32_t * ids, float * o, int64_t n_embd, int64_t n_ff, int n_used, int64_t s01d, int64_t s02d,
@@ -2224,18 +2243,9 @@ static void qwen4_moe9_down(int T, const void * down_w, const ggml_cuda_mm_fusio
             (uint32_t) (n_embd*nsh), one_fd, (uint32_t) s02d, s11, (uint32_t) n_embd, one_fd, 0u, 0u, 0u, ids_stride);
         return;
     }
-    const auto launch = [&]<int NT>() {
-        constexpr int nw = calc_nwarps(GGML_TYPE_Q8_0, NT, MMVQ_PARAMETERS_RDNA4);
-        static_assert(nw <= get_mmvq_mmid_max_batch_rdna4(t), "moe9: more warps than the MoE kernel's launch bounds");
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<t, 2, false, GGML_TYPE_Q8_0, NT>,
-            ggml_cuda_kernel_launch_params(dim3(n_embd/2, nsh), dim3(32, nw), 0, stream),
-            down_w, (const void *) hq, ids, f2, o, (uint32_t) n_ff, init_fastdiv_values(n_used), (uint32_t) n_embd,
-            (uint32_t) s01d, (uint32_t) (nsh*n_ff/QK8_1), (uint32_t) (n_embd*nsh),
-            (uint32_t) s02d, (uint32_t) (n_ff/QK8_1), (uint32_t) n_embd, (uint32_t) NT, ids_stride);
-    };
     switch (T) {
-        case 2: launch.template operator()<2>(); break;
-        case 3: launch.template operator()<3>(); break;
+        case 2: qwen4_moe9_down_multi<t, 2>(down_w, f2, hq, ids, o, n_embd, n_ff, n_used, s01d, s02d, ids_stride, stream); break;
+        case 3: qwen4_moe9_down_multi<t, 3>(down_w, f2, hq, ids, o, n_embd, n_ff, n_used, s01d, s02d, ids_stride, stream); break;
         default: GGML_ABORT("moe9: %d tokens", T);
     }
 }
