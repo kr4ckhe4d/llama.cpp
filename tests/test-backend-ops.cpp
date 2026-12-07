@@ -14449,6 +14449,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 1));
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 32, 4, 1));
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 3));
+    for (int64_t t : { 1, 2, 3, 4 }) {   // all Q8_0 (graph_optimize reorders the shared expert); 4: not fused
+        test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 512, 32, 8, t));
+    }
+    test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 512, 256, 8, 3));
     test_cases.emplace_back(new test_qwen4_moe9(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, 32, 8, 1));  // same type: not fused
     for (int64_t t : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         for (bool rollback : { false, true }) {

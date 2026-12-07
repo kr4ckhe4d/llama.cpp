@@ -2126,39 +2126,55 @@ static __global__ void __launch_bounds__(MOE9_RED_THREADS) qwen4_moe9_reduce(
 }
 
 bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type routed, ggml_type shared, int64_t n_embd, int64_t n_ff, int n_tokens) {
-    // the layouts the unfused kernels use on RDNA4, which the 9-channel launches repeat: gate/up 8 warps x 1 row, down
-    // small_k (8 warps x 8 rows; a Q8_0 row there splits over the threads as with 1 row)
-    if (!GGML_CUDA_CC_IS_RDNA4(cc) || !rdna4_small_k_enabled() || routed != GGML_TYPE_Q6_K || shared != GGML_TYPE_Q8_0) {
+    if (!GGML_CUDA_CC_IS_RDNA4(cc) || n_embd % QK_K != 0 || n_ff % QK_K != 0 || n_ff % MATRIX_ROW_PADDING != 0 ||
+            n_tokens < 1 || n_tokens > MOE9_MAX_T || n_tokens > get_mmvq_mmid_max_batch(routed, cc) ||
+            n_ff/QK8_1*(MOE9_MAX_USED + 1)*n_tokens > ggml_cuda_q8_1_cache::N_COUNTERS) {
         return false;
     }
     constexpr int bpi_q6 = get_vdr_mmvq(GGML_TYPE_Q6_K) * 32 / ggml_cuda_type_traits<GGML_TYPE_Q6_K>::qi;
     constexpr int bpi_q8 = get_vdr_mmvq(GGML_TYPE_Q8_0) * 32 / ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qi;
+    const bool sh_small_k = n_ff / QK8_0 <= bpi_q8 || n_embd / QK8_0 <= bpi_q8;
+    if (routed == GGML_TYPE_Q8_0 && shared == GGML_TYPE_Q8_0) {
+        // all Q8_0: every matmul of the block keeps the default layout (K too long for small_k), as the launches do
+        return !sh_small_k && !(rdna4_small_k_enabled() && rdna4_small_k_multi_iter());
+    }
+    // Q6_K routed, Q8_0 shared: the layouts the unfused kernels use on RDNA4, which the 9-channel launches repeat:
+    // gate/up 8 warps x 1 row, down small_k (8 warps x 8 rows; a Q8_0 row there splits over the threads as with 1 row)
+    if (!rdna4_small_k_enabled() || routed != GGML_TYPE_Q6_K || shared != GGML_TYPE_Q8_0) {
+        return false;
+    }
     const bool down_small_k    = n_ff / QK_K <= bpi_q6 || rdna4_small_k_multi_iter();
     const bool gate_up_small_k = n_embd / QK_K <= bpi_q6 || rdna4_small_k_multi_iter();
-    const bool sh_small_k      = n_ff / QK8_0 <= bpi_q8 || n_embd / QK8_0 <= bpi_q8;
-    return n_embd % QK_K == 0 && n_ff % QK_K == 0 && n_ff % MATRIX_ROW_PADDING == 0 && n_ff % 8 == 0 &&
-        down_small_k && !gate_up_small_k && !sh_small_k && n_tokens >= 1 && n_tokens <= MOE9_MAX_T &&
-        n_tokens <= get_mmvq_mmid_max_batch(routed, cc) &&
-        n_ff/QK8_1*(MOE9_MAX_USED + 1)*n_tokens <= ggml_cuda_q8_1_cache::N_COUNTERS;
+    return down_small_k && !gate_up_small_k && !sh_small_k;
 }
 
 // 2..4 tokens: the routed experts in mul_mat_vec_q_moe, the shared expert as its last channel with the plain kernel's
 // layout (calc_nwarps warps, so the launch has that many warps per block; the routed blocks leave the extra ones idle)
-template <int T>
+template <ggml_type type, int T>
 static void qwen4_moe9_launch_multi(const void * up_w, const ggml_cuda_mm_fusion_args_device & f1, const void * xq,
         const int32_t * ids, float * h, const void * down_w, const ggml_cuda_mm_fusion_args_device & f2, const block_q8_1 * hq,
         float * o, int64_t n_embd, int64_t n_ff, int n_used, int64_t s01u, int64_t s02u, int64_t s01d, int64_t s02d,
         int64_t s11x, uint32_t ids_stride, cudaStream_t stream) {
     constexpr int nw = calc_nwarps(GGML_TYPE_Q8_0, T, MMVQ_PARAMETERS_RDNA4);
     static_assert(nw >= T && calc_rows_per_block(GGML_TYPE_Q8_0, T, MMVQ_PARAMETERS_RDNA4, false, nw) == 2, "moe9 layout");
+    static_assert(nw <= get_mmvq_mmid_max_batch_rdna4(type), "moe9: more warps than the MoE kernel's launch bounds");
     const int nsh = n_used + 1;
     const dim3 block(32, nw);
-    ggml_cuda_kernel_launch(mul_mat_vec_q_moe<GGML_TYPE_Q6_K, 2, true, GGML_TYPE_Q8_0, T>,
-        ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), block, 0, stream),
-        up_w, xq, ids, f1, h, (uint32_t) n_embd, init_fastdiv_values(1), (uint32_t) n_ff,
-        (uint32_t) s01u, (uint32_t) s11x, (uint32_t) (n_ff*nsh),
-        (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) T, ids_stride);
-    ggml_cuda_kernel_launch(mul_mat_vec_q_moe<GGML_TYPE_Q6_K, 2, false, GGML_TYPE_Q8_0, T>,
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        // all Q8_0: the shared gate/up as a channel of the routed kernel, as upstream's shared-expert fusion runs it
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, 2, true>,
+            ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), dim3(32, T), 0, stream),
+            up_w, xq, ids, f1, h, (uint32_t) n_embd, init_fastdiv_values(1), (uint32_t) n_ff,
+            (uint32_t) s01u, (uint32_t) s11x, (uint32_t) (n_ff*nsh),
+            (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) T, ids_stride);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, 2, true, GGML_TYPE_Q8_0, T>,
+            ggml_cuda_kernel_launch_params(dim3(n_ff/2, nsh), block, 0, stream),
+            up_w, xq, ids, f1, h, (uint32_t) n_embd, init_fastdiv_values(1), (uint32_t) n_ff,
+            (uint32_t) s01u, (uint32_t) s11x, (uint32_t) (n_ff*nsh),
+            (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, (uint32_t) T, ids_stride);
+    }
+    ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, 2, false, GGML_TYPE_Q8_0, T>,
         ggml_cuda_kernel_launch_params(dim3(n_embd/2, nsh), block, 0, stream),
         down_w, (const void *) hq, ids, f2, o, (uint32_t) n_ff, init_fastdiv_values(n_used), (uint32_t) n_embd,
         (uint32_t) s01d, (uint32_t) (nsh*n_ff/QK8_1), (uint32_t) (n_embd*nsh),
@@ -2223,7 +2239,25 @@ void ggml_cuda_op_qwen4_moe9(ggml_backend_cuda_context & ctx,
     f2.shared_stride_col_dst = n_embd*nsh;
     f2.shared_channel_y = n_used;
 
-    if (T == 1) {
+    if (T == 1 && up_w->type == GGML_TYPE_Q8_0) {
+        // all Q8_0: no small_k; gate/up with the shared expert as a routed channel (upstream's shared-expert fusion),
+        // down with it as a mixed channel reading q8_1 channel n_used (faster than the routed kernel's own K loop)
+        const auto d1 = calc_launch_params<GGML_TYPE_Q8_0>(1, n_ff, nsh, 1, warp_size, table_id, false, false);
+        ggml_cuda_kernel_launch(mul_mat_vec_q<GGML_TYPE_Q8_0, 1, true>,
+            ggml_cuda_kernel_launch_params(d1.first, d1.second, 0, stream),
+            up_w->data, (const void *) xq, (const int32_t *) ids->data, f1, h.get(),
+            (uint32_t) n_embd, one_fd, (uint32_t) s01u, (uint32_t) s11x,
+            (uint32_t) (n_ff*nsh), one_fd, (uint32_t) s02u, (uint32_t) s11x,
+            (uint32_t) n_ff, one_fd, 0u, 0u, 0u, ids_stride);
+        const uint32_t s11 = n_ff/QK8_1;
+        const auto d2 = calc_launch_params<GGML_TYPE_Q8_0>(1, n_embd, nsh, 1, warp_size, table_id, false, false);
+        ggml_cuda_kernel_launch(mul_mat_vec_q<GGML_TYPE_Q8_0, 1, false, false, false, GGML_TYPE_Q8_0>,
+            ggml_cuda_kernel_launch_params(d2.first, d2.second, 0, stream),
+            down_w->data, (const void *) hq.get(), (const int32_t *) ids->data, f2, o.get(),
+            (uint32_t) n_ff, init_fastdiv_values(n_used), (uint32_t) s01d, s11*n_used,
+            (uint32_t) (n_embd*nsh), one_fd, (uint32_t) s02d, s11,
+            (uint32_t) n_embd, one_fd, 0u, 0u, 0u, ids_stride);
+    } else if (T == 1) {
         const auto d1 = calc_launch_params<GGML_TYPE_Q6_K>(1, n_ff, nsh, 1, warp_size, table_id, false, false);
         ggml_cuda_kernel_launch(mul_mat_vec_q<GGML_TYPE_Q6_K, 1, true, false, false, GGML_TYPE_Q8_0>,
             ggml_cuda_kernel_launch_params(d1.first, d1.second, 0, stream),
@@ -2241,11 +2275,13 @@ void ggml_cuda_op_qwen4_moe9(ggml_backend_cuda_context & ctx,
             (uint32_t) n_embd, one_fd, 0u, 0u, 0u, ids_stride);
     } else {
         f1.shared_channel_y = -1;
+        const bool q8 = up_w->type == GGML_TYPE_Q8_0;
+#define MOE9_MULTI(TY, NT) qwen4_moe9_launch_multi<TY, NT>(up_w->data, f1, xq, (const int32_t *) ids->data, h.get(), \
+            down_w->data, f2, hq.get(), o.get(), n_embd, n_ff, n_used, s01u, s02u, s01d, s02d, s11x, ids_stride, stream)
         switch (T) {
-            case 2: qwen4_moe9_launch_multi<2>(up_w->data, f1, xq, (const int32_t *) ids->data, h.get(), down_w->data, f2, hq.get(),
-                        o.get(), n_embd, n_ff, n_used, s01u, s02u, s01d, s02d, s11x, ids_stride, stream); break;
-            case 3: qwen4_moe9_launch_multi<3>(up_w->data, f1, xq, (const int32_t *) ids->data, h.get(), down_w->data, f2, hq.get(),
-                        o.get(), n_embd, n_ff, n_used, s01u, s02u, s01d, s02d, s11x, ids_stride, stream); break;
+            case 2: if (q8) { MOE9_MULTI(GGML_TYPE_Q8_0, 2); } else { MOE9_MULTI(GGML_TYPE_Q6_K, 2); } break;
+            case 3: if (q8) { MOE9_MULTI(GGML_TYPE_Q8_0, 3); } else { MOE9_MULTI(GGML_TYPE_Q6_K, 3); } break;
+#undef MOE9_MULTI
             default: GGML_ABORT("moe9: %d tokens", T);
         }
     }

@@ -3448,11 +3448,16 @@ struct qwen4_moe9_match {
 // MUL_MAT_ID gate, up, GLU, down; the weighted sum of the experts (MUL, n_used VIEWs, n_used - 1 ADDs); MUL_MAT shared
 // gate, up, GLU, down; the shared-expert gate (MUL_MAT, SIGMOID, MUL, ADD); 1 to 3 tokens
 static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc, qwen4_moe9_match & m) {
-    if (i + 4 >= cgraph->n_nodes) {
+    if (i + 7 >= cgraph->n_nodes) {
         return false;
     }
+    // with routed and shared weights of one type, graph_optimize moves the shared gate/up/GLU up behind the routed
+    // ones (ggml_cuda_match_shared_expert): then the order is routed gate/up/GLU, shared gate/up/GLU, routed down,
+    // the weighted sum, shared down, gate; otherwise routed gate/up/GLU/down, the weighted sum, shared gate/up/GLU/down
+    const bool rot = cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT;
+    const int  down_i = rot ? i + 6 : i + 3;
     const ggml_tensor * a = cgraph->nodes[i], * b = cgraph->nodes[i + 1];
-    const ggml_tensor * glu = cgraph->nodes[i + 2], * down = cgraph->nodes[i + 3];
+    const ggml_tensor * glu = cgraph->nodes[i + 2], * down = cgraph->nodes[down_i];
     if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
@@ -3479,16 +3484,19 @@ static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc
     const int64_t T = x->ne[2];
 
     ggml_cuda_moe_weighted_reduction_match r;
-    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, r) || r.experts != down || r.expert_scale != nullptr ||
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, down_i + 1, r) || r.experts != down || r.expert_scale != nullptr ||
             r.weights->ne[1] != ids->ne[0] || r.weights->ne[2] != T) {
         return false;
     }
-    const int j = i + 4 + r.node_count;
-    if (j + 8 > cgraph->n_nodes || j + 8 - i >= 32) {
+    const int j       = down_i + 1 + r.node_count;   // first node after the weighted sum
+    const int sa_i    = rot ? i + 3 : j;
+    const int sdown_i = rot ? j : j + 3;
+    const int gate_i  = sdown_i + 1;                 // shared expert gate: MUL_MAT, SIGMOID, MUL, ADD
+    if (gate_i + 4 > cgraph->n_nodes || gate_i + 4 - i >= 32) {
         return false;
     }
-    const ggml_tensor * sa = cgraph->nodes[j], * sb = cgraph->nodes[j + 1];
-    const ggml_tensor * sglu = cgraph->nodes[j + 2], * sdown = cgraph->nodes[j + 3];
+    const ggml_tensor * sa = cgraph->nodes[sa_i], * sb = cgraph->nodes[sa_i + 1];
+    const ggml_tensor * sglu = cgraph->nodes[sa_i + 2], * sdown = cgraph->nodes[sdown_i];
     if (sa->op != GGML_OP_MUL_MAT || sb->op != GGML_OP_MUL_MAT || sglu->op != GGML_OP_GLU || sdown->op != GGML_OP_MUL_MAT) {
         return false;
     }
@@ -3516,20 +3524,20 @@ static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc
 
     const ggml_tensor * shexp = nullptr;
     const ggml_tensor * moe   = nullptr;
-    if (!ggml_cuda_match_qwen4_shexp_gate(cgraph, j + 4, shexp, moe) || shexp != sdown || moe != r.dst) {
+    if (!ggml_cuda_match_qwen4_shexp_gate(cgraph, gate_i, shexp, moe) || shexp != sdown || moe != r.dst) {
         return false;
     }
-    const ggml_tensor * gmm = cgraph->nodes[j + 4];
+    const ggml_tensor * gmm = cgraph->nodes[gate_i];
     if (gmm->src[1]->data != x->data || gmm->src[0]->ne[0] != n_embd || gmm->src[1]->ne[1] != T) {
         return false;
     }
 
-    const int count = j + 8 - i;
+    const int count = gate_i + 4 - i;
     ggml_op ops[32];
     for (int k = 0; k < count; ++k) {
         ops[k] = cgraph->nodes[i + k]->op;
     }
-    const int out = j + 7;
+    const int out = gate_i + 3;
     if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, &out, 1)) {
         return false;
     }
