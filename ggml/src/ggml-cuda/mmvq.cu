@@ -500,18 +500,11 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-// GGML_CUDA_RDNA4_SMALL_K=0 restores the previous RDNA4 behaviour (small_k off) for A/B testing.
+// small_k on RDNA4 (small_k in GGML_CUDA_RDNA4_OFF turns it off). It pays only when one warp covers the whole row in
+// one loop iteration (Q8_0 K <= 256, Q6_K K <= 512). With more iterations a warp runs them back to back: Q6_K K = 2048
+// (8 blocks, 4 iterations) took 31.6 us against 25.1 on the 8-warp block, Q8_0 K = 512 12.1 against 5.2.
 static bool rdna4_small_k_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA4_SMALL_K"); return !(e && e[0] == '0'); }();
-    return on;
-}
-
-// On RDNA4 small_k pays only when one warp covers the whole row in one loop iteration (Q8_0 K <= 256, Q6_K K <= 512).
-// With more iterations a warp runs them back to back: Q6_K K = 2048 (8 blocks, 4 iterations) took 31.6 us against
-// 25.1 on the 8-warp block, Q8_0 K = 512 12.1 against 5.2. GGML_CUDA_RDNA4_SMALL_K_MULTI=1 allows it again (A/B).
-static bool rdna4_small_k_multi_iter() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_RDNA4_SMALL_K_MULTI"); return e && e[0] == '1'; }();
-    return on;
+    return !ggml_cuda_rdna4_off(GGML_CUDA_RDNA4_OPT_SMALL_K);
 }
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
@@ -1626,7 +1619,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 (GGML_CUDA_CC_IS_RDNA(cc) && !(GGML_CUDA_CC_IS_RDNA4(cc) && rdna4_small_k_enabled()))) {
             use = false;
         }
-        if (GGML_CUDA_CC_IS_RDNA4(cc) && blocks_per_row_x > blocks_per_iter_1warp && !rdna4_small_k_multi_iter()) {
+        if (GGML_CUDA_CC_IS_RDNA4(cc) && blocks_per_row_x > blocks_per_iter_1warp) {
             use = false;
         }
 
@@ -2131,7 +2124,7 @@ static bool moe9_rdna4_small_k(int64_t k) {
     constexpr int bpi1   = get_vdr_mmvq(t) * 32 / ggml_cuda_type_traits<t>::qi;
     constexpr int nwarps = calc_nwarps(t, 1, MMVQ_PARAMETERS_RDNA4);
     const int64_t blocks = k / ggml_cuda_type_traits<t>::qk;
-    return nwarps > 1 && blocks < nwarps*bpi1 && rdna4_small_k_enabled() && (blocks <= bpi1 || rdna4_small_k_multi_iter());
+    return nwarps > 1 && blocks < nwarps*bpi1 && rdna4_small_k_enabled() && blocks <= bpi1;
 }
 
 // routed types run with a Q8_0 shared expert in the routed kernels: one token gives them 8 warps a row on RDNA4, as
@@ -2150,7 +2143,7 @@ static bool moe9_small_k(ggml_type t, int64_t k, bool & ok) {
 
 bool ggml_cuda_qwen4_moe9_supported(int cc, ggml_type gate_up, ggml_type down, ggml_type shared, int64_t n_embd,
         int64_t n_ff, int n_tokens) {
-    if (!GGML_CUDA_CC_IS_RDNA4(cc) || n_embd % QK_K != 0 || n_ff % QK_K != 0 || n_ff % MATRIX_ROW_PADDING != 0 ||
+    if (!ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_MOE9, cc) || n_embd % QK_K != 0 || n_ff % QK_K != 0 || n_ff % MATRIX_ROW_PADDING != 0 ||
             n_tokens < 1 || n_tokens > MOE9_MAX_T || n_tokens > get_mmvq_mmid_max_batch(gate_up, cc) ||
             n_tokens > get_mmvq_mmid_max_batch(down, cc) || shared != GGML_TYPE_Q8_0 ||
             n_ff/QK8_1*(MOE9_MAX_USED + 1)*n_tokens > ggml_cuda_q8_1_cache::N_COUNTERS) {

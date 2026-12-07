@@ -146,13 +146,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    // RDNA4 (the only RDNA the sparse tile kernel is compiled for): GGML_CUDA_FA_SPARSE_RDNA=0 turns it off,
-    // GGML_CUDA_FA_SPARSE_RDNA_MIN_KV sets the cache size from which it is used (head size 256 only so far: Qwen4's QSA
-    // layers, 2,051 of n_kv positions kept)
+    // RDNA4 (the only RDNA the sparse tile kernel is compiled for; fa_sparse in GGML_CUDA_RDNA4_OFF turns it off), from
+    // 8192 cached positions (head size 256 only so far: Qwen4's QSA layers, 2,051 of n_kv positions kept)
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-        static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA"); return !(e && e[0] == '0'); }();
-        static const int64_t min_kv = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA_MIN_KV"); return e ? atoll(e) : (int64_t) 8192; }();
-        if (!on || n_kv_max > n_kv/4) {
+        constexpr int64_t min_kv = 8192;
+        if (ggml_cuda_rdna4_off(GGML_CUDA_RDNA4_OPT_FA_SPARSE) || n_kv_max > n_kv/4) {
             return false;
         }
         if (DKQ == 256 && DV == 256) {
@@ -235,11 +233,11 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
     // RDNA4 (WMMA, 16+ columns a tile): head size 256 only so far (Qwen4's QSA layers in 2-8 token passes); a tile of
-    // ncols1 queries gathers the union of their positions, up to ncols1*n_kv_max. GGML_CUDA_FA_SPARSE_RDNA=0 turns it off
+    // ncols1 queries gathers the union of their positions, up to ncols1*n_kv_max; used where the cache holds at least
+    // twice that (fa_sparse in GGML_CUDA_RDNA4_OFF turns it off)
     if (GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc)) {
-        static const bool rdna_on = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA"); return !(e && e[0] == '0'); }();
-        static const int64_t f = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_RDNA_MMA_F"); return e ? atoll(e) : (int64_t) 2; }();
-        return rdna_on && ncols1*ncols2 >= 16 && Q->ne[0] == 256 && V->ne[0] == 256 && dst->src[5] == nullptr &&
+        constexpr int64_t f = 2;
+        return !ggml_cuda_rdna4_off(GGML_CUDA_RDNA4_OPT_FA_SPARSE) && ncols1*ncols2 >= 16 && Q->ne[0] == 256 && V->ne[0] == 256 && dst->src[5] == nullptr &&
             mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
             mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
             K->ne[1] >= std::max<int64_t>(16384, f*ncols1*n_kv_max);

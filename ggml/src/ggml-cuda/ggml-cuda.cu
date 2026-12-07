@@ -182,6 +182,38 @@ static bool ggml_cuda_register_host_enabled() {
     return enabled;
 }
 
+uint32_t ggml_cuda_rdna4_off_mask() {
+    static const uint32_t mask = [] {
+        static const char * names[GGML_CUDA_RDNA4_OPT_COUNT] = {
+            "small_k", "fa_sparse", "q8_1_cache", "glu_multi", "q8_out", "hc_mix", "hc_post_mix", "hc_pre_q8",
+            "hc_mix_narrow", "kpool", "shexp_gate", "moe9", "gdn_prep", "gdn_conv", "gdn_out", "attn_gate",
+        };
+        static_assert(GGML_CUDA_RDNA4_OPT_COUNT <= 32, "mask is 32 bits");
+        uint32_t m = 0;
+        const char * e = getenv("GGML_CUDA_RDNA4_OFF");
+        while (e != nullptr && *e != '\0') {
+            const char * comma = strchr(e, ',');
+            const size_t n = comma ? (size_t) (comma - e) : strlen(e);
+            bool known = n == 3 && strncmp(e, "all", 3) == 0;
+            if (known) {
+                m = ~0u;
+            }
+            for (int k = 0; k < GGML_CUDA_RDNA4_OPT_COUNT && !known; ++k) {
+                if (strlen(names[k]) == n && strncmp(e, names[k], n) == 0) {
+                    m |= 1u << k;
+                    known = true;
+                }
+            }
+            if (!known && n > 0) {
+                GGML_LOG_WARN("%s: GGML_CUDA_RDNA4_OFF: unknown name '%.*s'\n", __func__, (int) n, e);
+            }
+            e = comma ? comma + 1 : nullptr;
+        }
+        return m;
+    }();
+    return mask;
+}
+
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
     return disabled;

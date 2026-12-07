@@ -1397,6 +1397,41 @@ const ggml_cuda_device_info & ggml_cuda_info();
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
 
+// The decode paths tuned on RDNA4 (small-K mmvq, the q8_1 cache, the Qwen4 fusions, sparse flash attention at head size
+// 256) have only been measured on RDNA4, so they run only there: every other device keeps the code it ran before.
+// GGML_CUDA_RDNA4_OFF=<name>[,<name>...] or "all" turns paths off (A/B tests); the names are in ggml_cuda_rdna4_off_mask.
+enum ggml_cuda_rdna4_opt {
+    GGML_CUDA_RDNA4_OPT_SMALL_K,        // small_k: mmvq with one warp a row where it covers the row in one pass
+    GGML_CUDA_RDNA4_OPT_FA_SPARSE,      // fa_sparse: sparse flash attention for head size 256 (Qwen4 QSA)
+    GGML_CUDA_RDNA4_OPT_Q8_1_CACHE,     // q8_1_cache: q8_1 copies of matrix-vector inputs reused across matmuls
+    GGML_CUDA_RDNA4_OPT_GLU_MULTI,      // glu_multi: gate+up+GLU in one mul_mat_vec_q at 2-4 columns
+    GGML_CUDA_RDNA4_OPT_Q8_OUT,         // q8_out: that kernel writes the down matmul's q8_1 input
+    GGML_CUDA_RDNA4_OPT_HC_MIX,         // hc_mix: the Qwen4 hyper-connection mix in two kernels
+    GGML_CUDA_RDNA4_OPT_HC_POST_MIX,    // hc_post_mix: the combine before a mix done by the mix's down kernel
+    GGML_CUDA_RDNA4_OPT_HC_PRE_Q8,      // hc_pre_q8: the mix writes its output's q8_1 copy for the next matmul
+    GGML_CUDA_RDNA4_OPT_HC_MIX_NARROW,  // hc_mix_narrow: 512-thread down blocks at 1 token
+    GGML_CUDA_RDNA4_OPT_KPOOL,          // kpool: the QSA k-pool cache update in one kernel
+    GGML_CUDA_RDNA4_OPT_SHEXP_GATE,     // shexp_gate: the shared-expert gate and the sum with the routed experts
+    GGML_CUDA_RDNA4_OPT_MOE9,           // moe9: the shared expert as a 9th expert in the routed-expert kernels
+    GGML_CUDA_RDNA4_OPT_GDN_PREP,       // gdn_prep: the GDN layer inputs (q/k l2 norms, gate and beta)
+    GGML_CUDA_RDNA4_OPT_GDN_CONV,       // gdn_conv: the GDN convolution step with the norms
+    GGML_CUDA_RDNA4_OPT_GDN_OUT,        // gdn_out: the GDN gated norm with ssm_out's q8_1 input
+    GGML_CUDA_RDNA4_OPT_ATTN_GATE,      // attn_gate: the attention output gate with attn_output's q8_1 input
+    GGML_CUDA_RDNA4_OPT_COUNT,
+};
+
+uint32_t ggml_cuda_rdna4_off_mask();
+
+// the path is off by GGML_CUDA_RDNA4_OFF (callers that already know the device is RDNA4)
+static inline bool ggml_cuda_rdna4_off(ggml_cuda_rdna4_opt opt) {
+    return (ggml_cuda_rdna4_off_mask() >> opt) & 1;
+}
+
+// the path runs on a device of compute capability cc
+static inline bool ggml_cuda_rdna4_opt_on(ggml_cuda_rdna4_opt opt, int cc) {
+    return GGML_CUDA_CC_IS_RDNA4(cc) && !ggml_cuda_rdna4_off(opt);
+}
+
 bool ggml_cuda_pool_debug_enabled();
 
 struct ggml_cuda_pool {
@@ -1473,7 +1508,7 @@ struct ggml_cuda_internal_async;
 // q8_1 copies of matrix-vector inputs, reused when several matmuls read the same input (the routed and the shared
 // experts of a layer, k and v). Valid within one graph compute: cleared at its start, and a slot is dropped when a node
 // writes memory that overlaps its input. Lookups need the same stream, so concurrent streams never share a slot. The
-// slots are allocated before any graph capture and never move. GGML_CUDA_Q8_1_CACHE=0 turns it off.
+// slots are allocated before any graph capture and never move. RDNA4 only (q8_1_cache in GGML_CUDA_RDNA4_OFF).
 struct ggml_cuda_q8_1_cache {
     static constexpr int    N_SLOTS    = 8;
     static constexpr size_t SLOT_BYTES = 256*1024;
@@ -1537,17 +1572,9 @@ struct ggml_cuda_q8_1_cache {
     bool     enabled = false;
     int      n_valid = 0;
 
-    static bool env_enabled() {
-        static const bool on = [] {
-            const char * e = getenv("GGML_CUDA_Q8_1_CACHE");
-            return e == nullptr || atoi(e) != 0;
-        }();
-        return on;
-    }
-
     // call outside of any stream capture
     void prepare(int dev) {
-        if (!env_enabled()) {
+        if (!ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_Q8_1_CACHE, ggml_cuda_info().devices[dev].cc)) {
             enabled = false;
             return;
         }

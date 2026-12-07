@@ -29,12 +29,6 @@
 #include <cstring>
 #include <initializer_list>
 
-// GGML_CUDA_FUSE_HC_POST_SIGMOID=0 turns off the Qwen4 sigmoid -> scale -> hc_post fusion (A/B testing)
-static bool hc_post_sigmoid_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_POST_SIGMOID"); return !(e && e[0] == '0'); }();
-    return on;
-}
-
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -161,15 +155,14 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-// GGML_CUDA_MMVQ_GLU_MULTI=0 keeps gate/up/GLU unfused at 2-4 columns (MTP verify passes)
-static bool mmvq_glu_multi_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_GLU_MULTI"); return e == nullptr || atoi(e) != 0; }();
-    return on;
+// glu_multi in GGML_CUDA_RDNA4_OFF
+static bool mmvq_glu_multi_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GLU_MULTI, ggml_cuda_info().devices[device].cc);
 }
 
 // gate + up + GLU into one mul_mat_vec_q at 2-4 columns: the same dot products and reductions as the two matmuls
 static bool ggml_cuda_should_fuse_mul_mat_vec_q_glu_multi(const ggml_tensor * up, const ggml_tensor * gate) {
-    if (!mmvq_glu_multi_enabled() || up->op != GGML_OP_MUL_MAT || up->ne[1] < 2 || up->ne[1] > 4 || up->ne[2] != 1 ||
+    if (!mmvq_glu_multi_enabled(ggml_cuda_get_device()) || up->op != GGML_OP_MUL_MAT || up->ne[1] < 2 || up->ne[1] > 4 || up->ne[2] != 1 ||
             up->ne[3] != 1 || ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0)) {
         return false;
     }
@@ -2971,10 +2964,9 @@ static int ggml_cuda_mul_mat_vec_f_group(const ggml_cgraph * cgraph, int i) {
 }
 
 
-// GGML_CUDA_FUSE_HC_MIX=0 turns off the fused Qwen4 hyper-connection mix (A/B testing)
-static bool hc_mix_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_MIX"); return !(e && e[0] == '0'); }();
-    return on;
+// hc_mix in GGML_CUDA_RDNA4_OFF
+static bool hc_mix_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_HC_MIX, ggml_cuda_info().devices[device].cc);
 }
 
 // qwen4exp build_hc_mix with the combined down+inject matmul, nodes i..i+10:
@@ -3071,10 +3063,9 @@ static bool ggml_cuda_match_qwen4_hc_mix(const ggml_cgraph * cgraph, int i) {
     return !overlap(mul, sc) && !overlap(mul, pre) && !overlap(sc, pre);
 }
 
-// GGML_CUDA_FUSE_HC_POST_MIX=0: the hc_post before a hyper-connection mix stays a separate kernel (A/B testing)
-static bool hc_post_mix_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_HC_POST_MIX"); return !(e && e[0] == '0'); }();
-    return on;
+// hc_post_mix in GGML_CUDA_RDNA4_OFF
+static bool hc_post_mix_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_HC_POST_MIX, ggml_cuda_info().devices[device].cc);
 }
 
 // nodes i..i+2 are SIGMOID SCALE DSV4_HC_POST (no comb) and i+3..i+13 a hyper-connection mix that reads the hc_post's
@@ -3091,19 +3082,6 @@ static bool ggml_cuda_match_qwen4_hc_post_mix(const ggml_cgraph * cgraph, int i)
     const ggml_tensor * rms  = cgraph->nodes[i + 3];
     if (post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM || rms->src[0] != post ||
             post->src[2] != scl || scl->src[0] != sig || post->src[3] != nullptr) {
-        static const bool dbg = getenv("GGML_CUDA_HC_POST_MIX_DBG") != nullptr;
-        if (dbg && post->op == GGML_OP_DSV4_HC_POST) {
-            GGML_LOG_INFO("hc_post_mix: next %s(%s) %s(%s) %s src3 %p\n", ggml_op_desc(rms), rms->name,
-                    ggml_op_desc(cgraph->nodes[i + 4]), cgraph->nodes[i + 4]->name, ggml_op_desc(cgraph->nodes[i + 5]),
-                    (void *) post->src[3]);
-        }
-        return false;
-    }
-    if (!ggml_cuda_match_qwen4_hc_mix(cgraph, i + 3)) {
-        static const bool dbg = getenv("GGML_CUDA_HC_POST_MIX_DBG") != nullptr;
-        if (dbg) {
-            GGML_LOG_INFO("hc_post_mix: mix rejected at %s\n", rms->name);
-        }
         return false;
     }
     if (!ggml_cuda_match_qwen4_hc_mix(cgraph, i + 3)) {
@@ -3138,10 +3116,9 @@ static bool ggml_cuda_match_qwen4_hc_post_mix(const ggml_cgraph * cgraph, int i)
     return !overlap(post, cgraph->nodes[i + 3 + 8]->src[0]);
 }
 
-// GGML_CUDA_HC_PRE_Q8=0: the hc mix up kernel does not write pre's q8_1 copy for the next matmul
-static bool hc_pre_q8_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_PRE_Q8"); return !(e && e[0] == '0'); }();
-    return on;
+// hc_pre_q8 in GGML_CUDA_RDNA4_OFF
+static bool hc_pre_q8_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_HC_PRE_Q8, ggml_cuda_info().devices[device].cc);
 }
 
 // The first quantized matmul after node `from` that reads all of t (the same memory, contiguous, rows of t->ne[0]) through
@@ -3174,16 +3151,15 @@ static const ggml_tensor * ggml_cuda_find_q8_consumer(const ggml_cgraph * cgraph
     return nullptr;
 }
 
-// GGML_CUDA_MMVQ_Q8_OUT=0: the fused gate/up/GLU mul_mat_vec_q does not write the down matmul's q8_1 input
-static bool mmvq_q8_out_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_Q8_OUT"); return !(e && e[0] == '0'); }();
-    return on;
+// q8_out in GGML_CUDA_RDNA4_OFF
+static bool mmvq_q8_out_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_Q8_OUT, ggml_cuda_info().devices[device].cc);
 }
 
 // a q8_1 cache slot for the matmul that reads the GLU output next, or nullptr
 static void * ggml_cuda_glu_q8_out(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int glu_idx) {
     const ggml_tensor * glu = cgraph->nodes[glu_idx];
-    if (!mmvq_q8_out_enabled() || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+    if (!mmvq_q8_out_enabled(cuda_ctx->device) || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
             glu->ne[0] % MATRIX_ROW_PADDING != 0 || ggml_nelements(glu)/QK8_1 > ggml_cuda_q8_1_cache::N_COUNTERS ||
             cuda_ctx->q8_1_cache.counters == nullptr) {
         return nullptr;
@@ -3196,10 +3172,9 @@ static void * ggml_cuda_glu_q8_out(ggml_backend_cuda_context * cuda_ctx, const g
     return cuda_ctx->q8_1_cache.reserve(s1, s1->ne[0], size, cuda_ctx->stream());
 }
 
-// GGML_CUDA_FUSE_KPOOL=0 turns off the fused Qwen4 QSA k-pool update
-static bool kpool_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_KPOOL"); return !(e && e[0] == '0'); }();
-    return on;
+// kpool in GGML_CUDA_RDNA4_OFF
+static bool kpool_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_KPOOL, ggml_cuda_info().devices[device].cc);
 }
 
 // the tensor under a chain of views/reshapes
@@ -3352,10 +3327,9 @@ static bool ggml_cuda_match_qwen4_kpool(const ggml_cgraph * cgraph, int i, qwen4
     return true;
 }
 
-// GGML_CUDA_FUSE_SHEXP_GATE=0 turns off the fused Qwen4 shared-expert gate (A/B testing)
-static bool shexp_gate_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_SHEXP_GATE"); return !(e && e[0] == '0'); }();
-    return on;
+// shexp_gate in GGML_CUDA_RDNA4_OFF
+static bool shexp_gate_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_SHEXP_GATE, ggml_cuda_info().devices[device].cc);
 }
 
 // the block size launch_mul_mat_vec_f picks for a row of ncols on a 32-wide warp, max 256
@@ -3432,10 +3406,9 @@ static bool ggml_cuda_match_qwen4_shexp_gate(const ggml_cgraph * cgraph, int i, 
     return true;
 }
 
-// GGML_CUDA_FUSE_MOE9=0 turns off the Qwen4 MoE block with the shared expert as a 9th expert (A/B testing)
-static bool moe9_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_MOE9"); return !(e && e[0] == '0'); }();
-    return on;
+// moe9 in GGML_CUDA_RDNA4_OFF
+static bool moe9_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_MOE9, ggml_cuda_info().devices[device].cc);
 }
 
 struct qwen4_moe9_match {
@@ -3555,28 +3528,22 @@ static bool ggml_cuda_match_qwen4_moe9(const ggml_cgraph * cgraph, int i, int cc
     if (m.alias && T > 1) {
         return false;  // the reduction runs one block per token, which could overwrite another token's inputs
     }
-    if (getenv("GGML_CUDA_MOE9_DBG")) {
-        GGML_LOG_INFO("moe9: %s matched, %d nodes, alias %d\n", m.dst->name, count, (int) m.alias);
-    }
     return true;
 }
 
-// GGML_CUDA_FUSE_GDN_PREP=0 turns off the fused Qwen4 GDN input kernels (A/B testing)
-static bool gdn_prep_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_PREP"); return !(e && e[0] == '0'); }();
-    return on;
+// gdn_prep in GGML_CUDA_RDNA4_OFF
+static bool gdn_prep_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GDN_PREP, ggml_cuda_info().devices[device].cc);
 }
 
-// GGML_CUDA_FUSE_GDN_CONV=0 turns off only the convolution step fusion (the norms then run as their own fusion)
-static bool gdn_conv_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_CONV"); return !(e && e[0] == '0'); }();
-    return on;
+// gdn_conv in GGML_CUDA_RDNA4_OFF
+static bool gdn_conv_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GDN_CONV, ggml_cuda_info().devices[device].cc);
 }
 
-// GGML_CUDA_FUSE_GDN_OUT=0 turns off the GDN output fusion (gated norm, with the q8_1 copy for ssm_out)
-static bool attn_gate_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_ATTN_GATE"); return !(e && e[0] == '0'); }();
-    return on;
+// attn_gate in GGML_CUDA_RDNA4_OFF
+static bool attn_gate_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_ATTN_GATE, ggml_cuda_info().devices[device].cc);
 }
 
 // qwen4exp gated attention output: CONT(view of the gate half of Qcur_full, [ne0, heads, T]) UNARY(SIGMOID) MUL(attn,
@@ -3636,9 +3603,9 @@ static bool ggml_cuda_match_qwen4_attn_gate(const ggml_cgraph * cgraph, int i, q
     return true;
 }
 
-static bool gdn_out_fusion_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_GDN_OUT"); return !(e && e[0] == '0'); }();
-    return on;
+// gdn_out in GGML_CUDA_RDNA4_OFF
+static bool gdn_out_fusion_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GDN_OUT, ggml_cuda_info().devices[device].cc);
 }
 
 // qwen4exp GDN output, build_norm_gated: RMS_NORM(x) MUL(., w) [views] UNARY(SIGMOID, z) MUL(norm, sig), on 128-wide
@@ -3985,7 +3952,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_FILL && kpool_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+    if (node->op == GGML_OP_FILL && kpool_fusion_enabled(cuda_ctx->device) && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
         qwen4_kpool_match m;
         if (ggml_cuda_match_qwen4_kpool(cgraph, i, m)) {
             ggml_cuda_op_qwen4_kpool_update(*cuda_ctx, node, cgraph->nodes[m.cc], cgraph->nodes[m.sr1], cgraph->nodes[m.gr],
@@ -3995,17 +3962,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_RMS_NORM && hc_mix_fusion_enabled() &&
+    if (node->op == GGML_OP_RMS_NORM && hc_mix_fusion_enabled(cuda_ctx->device) &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 && ggml_cuda_match_qwen4_hc_mix(cgraph, i)) {
         const ggml_tensor * pre = cgraph->nodes[i + 10];
-        const ggml_tensor * mm_src1 = hc_pre_q8_enabled() && ggml_is_contiguous(pre) &&
+        const ggml_tensor * mm_src1 = hc_pre_q8_enabled(cuda_ctx->device) && ggml_is_contiguous(pre) &&
                 pre->ne[0] % MATRIX_ROW_PADDING == 0 ? ggml_cuda_find_q8_consumer(cgraph, i + 10, pre, 64) : nullptr;
         ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 4], cgraph->nodes[i + 5],
                 cgraph->nodes[i + 7], cgraph->nodes[i + 8], cgraph->nodes[i + 10], mm_src1);
         return 10;
     }
 
-    if (node->op == GGML_OP_MUL_MAT && shexp_gate_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+    if (node->op == GGML_OP_MUL_MAT && shexp_gate_fusion_enabled(cuda_ctx->device) && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
         const ggml_tensor * shexp = nullptr;
         const ggml_tensor * moe   = nullptr;
         if (ggml_cuda_match_qwen4_shexp_gate(cgraph, i, shexp, moe)) {
@@ -4014,11 +3981,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (gdn_prep_fusion_enabled() && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+    if (gdn_prep_fusion_enabled(cuda_ctx->device) && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
         // the fused step runs where the convolution's input is: the concat and the state update are skipped at the
         // concat, the nodes in between (if any compute) run in order, and the kernel is launched at the SSM_CONV (or
         // the CONT before it); with nothing to run in between, it is launched at the concat
-        if (gdn_conv_fusion_enabled()) {
+        if (gdn_conv_fusion_enabled(cuda_ctx->device)) {
             qwen4_gdn_conv_match m;
             auto launch = [&](int ci) {
                 const int s = m.conv;
@@ -4056,7 +4023,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
         }
-        if (node->op == GGML_OP_CONT && attn_gate_fusion_enabled()) {
+        if (node->op == GGML_OP_CONT && attn_gate_fusion_enabled(cuda_ctx->device)) {
             qwen4_attn_gate_match m;
             if (ggml_cuda_match_qwen4_attn_gate(cgraph, i, m)) {
                 ggml_cuda_op_qwen4_attn_gate(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
@@ -4064,7 +4031,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 return 2;
             }
         }
-        if (node->op == GGML_OP_RMS_NORM && gdn_out_fusion_enabled()) {
+        if (node->op == GGML_OP_RMS_NORM && gdn_out_fusion_enabled(cuda_ctx->device)) {
             qwen4_gdn_out_match m;
             if (ggml_cuda_match_qwen4_gdn_out(cgraph, i, m)) {
                 ggml_cuda_op_qwen4_gdn_out(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[m.sig],
@@ -4215,7 +4182,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
-    if (node->op == GGML_OP_MUL_MAT_ID && moe9_fusion_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
+    if (node->op == GGML_OP_MUL_MAT_ID && moe9_fusion_enabled(cuda_ctx->device) && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 && cuda_ctx->q8_1_cache.counters != nullptr) {
         qwen4_moe9_match m;
         if (ggml_cuda_match_qwen4_moe9(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].cc, m)) {
@@ -4748,13 +4715,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // Qwen4 hyper-connection combine followed by the next mix: the mix's down kernel does the combine
-    if (node->op == GGML_OP_UNARY && hc_mix_fusion_enabled() && hc_post_mix_enabled() && hc_post_sigmoid_fusion_enabled() &&
+    if (node->op == GGML_OP_UNARY && hc_mix_fusion_enabled(cuda_ctx->device) && hc_post_mix_enabled(cuda_ctx->device) &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
             ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
             ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f && ggml_cuda_match_qwen4_hc_post_mix(cgraph, i)) {
         const int j = i + 3;
         const ggml_tensor * pre = cgraph->nodes[j + 10];
-        const ggml_tensor * mm_src1 = hc_pre_q8_enabled() && ggml_is_contiguous(pre) &&
+        const ggml_tensor * mm_src1 = hc_pre_q8_enabled(cuda_ctx->device) && ggml_is_contiguous(pre) &&
                 pre->ne[0] % MATRIX_ROW_PADDING == 0 ? ggml_cuda_find_q8_consumer(cgraph, j + 10, pre, 64) : nullptr;
         ggml_cuda_op_qwen4_hc_mix(*cuda_ctx, cgraph->nodes[j], cgraph->nodes[j + 1], cgraph->nodes[j + 4], cgraph->nodes[j + 5],
                 cgraph->nodes[j + 7], cgraph->nodes[j + 8], cgraph->nodes[j + 10], mm_src1,
@@ -4762,10 +4729,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 13;
     }
 
-    // Qwen4 hyper-connection combine: w = 2 * sigmoid(inject), then hc_post (no scale before the sigmoid);
-    // GGML_CUDA_FUSE_HC_POST_SIGMOID=0 turns it off (A/B)
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) &&
-            hc_post_sigmoid_fusion_enabled()) {
+    // Qwen4 hyper-connection combine: w = 2 * sigmoid(inject), then hc_post (no scale before the sigmoid)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }

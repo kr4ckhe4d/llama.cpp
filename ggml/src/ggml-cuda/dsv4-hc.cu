@@ -953,11 +953,10 @@ static void qwen4_hc_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tens
 
     // 1024 threads, 8 rows (4 warps each) a block: every block reads all of x and gamma, so fewer, bigger blocks
     // cut that L2 traffic (33 blocks: 5.2 / 8.0 us at 1 / 3 tokens cache-warm, against 7.0 / 14.3 with 130 blocks of 256)
-    // GGML_CUDA_HC_MIX_DOWN_NARROW=0: 1024 threads / 8 rows at 1 token too (A/B); else 512 / 4 at 1 token (65 blocks
-    // instead of 33 on a 64-CU card; each block still reads all of x, which at 1 token is cheap)
+    // at 1 token 512 threads / 4 rows (65 blocks instead of 33 on a 64-CU card; each block still reads all of x, which at
+    // 1 token is cheap); hc_mix_narrow in GGML_CUDA_RDNA4_OFF keeps 1024 / 8 there too (A/B)
     // (traced at 1 token, n_embd 2048: 1024 / 8 rows 7.9 us, 512 / 4 6.7, 512 / 2 7.2, 256 / 2 6.9)
-    static const bool narrow_env = [] { const char * e = getenv("GGML_CUDA_HC_MIX_DOWN_NARROW"); return !(e && e[0] == '0'); }();
-    const bool narrow = T == 1 && narrow_env;
+    const bool narrow = T == 1 && !ggml_cuda_rdna4_off(GGML_CUDA_RDNA4_OPT_HC_MIX_NARROW);
     const int  rows_b = narrow ? HC_MIX_DOWN_ROWS/2 : HC_MIX_DOWN_ROWS;
     const dim3 grid_down((nrows + rows_b - 1) / rows_b, 1, 1);
     const dim3 block_down(narrow ? HC_MIX_DOWN_THREADS/2 : HC_MIX_DOWN_THREADS, 1, 1);
