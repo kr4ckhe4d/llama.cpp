@@ -9058,10 +9058,12 @@ struct test_ffn_q8_handoff : public test_case {
     const ggml_type type;
     const int64_t n;
     const bool routed;
+    const bool skip;   // some slots have id -1 (skipped experts count into the q8_1 copy as zero rows)
 
-    test_ffn_q8_handoff(ggml_type type, int64_t n, bool routed) : type(type), n(n), routed(routed) {}
+    test_ffn_q8_handoff(ggml_type type, int64_t n, bool routed, bool skip = false)
+        : type(type), n(n), routed(routed), skip(skip) {}
 
-    std::string vars() override { return VARS_TO_STR3(type, n, routed); }
+    std::string vars() override { return skip ? VARS_TO_STR4(type, n, routed, skip) : VARS_TO_STR3(type, n, routed); }
     std::string op_desc(ggml_tensor *) override { return "FFN_Q8_HANDOFF"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
@@ -9087,7 +9089,7 @@ struct test_ffn_q8_handoff : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, 8);
+        init_mul_mat_id_tensors(ctx, 8, skip);
     }
 };
 
@@ -14466,6 +14468,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 1, 2, 3, 4, 5 }) {
             test_cases.emplace_back(new test_ffn_q8_handoff(type, n, false));
             test_cases.emplace_back(new test_ffn_q8_handoff(type, n, true));
+            test_cases.emplace_back(new test_ffn_q8_handoff(type, n, true, true));
         }
     }
     for (int64_t t : { 1, 3, 8, 9 }) {   // 9: not fused
