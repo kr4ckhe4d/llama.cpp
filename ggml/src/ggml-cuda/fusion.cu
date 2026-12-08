@@ -3345,6 +3345,20 @@ static int ggml_cuda_mmvf_block_size(int64_t ncols) {
     return (int) best;
 }
 
+// a and b address the same elements in the same layout (strides of size-1 dims do not matter): a fused kernel
+// that reads each element before writing the same element may then write in place over b
+static bool ggml_cuda_is_exact_alias(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data != b->data || a->type != b->type) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (a->ne[i] != b->ne[i] || (a->ne[i] > 1 && a->nb[i] != b->nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
     const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
@@ -3575,7 +3589,9 @@ static bool ggml_cuda_match_qwen4_attn_gate(const ggml_cgraph * cgraph, int i, q
             !ggml_is_contiguous(cont) || !ggml_is_contiguous(sig) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(a) ||
             !ggml_are_same_shape(a, cont) || !ggml_are_same_shape(mul, cont) || a->ne[0] != C ||
             (uintptr_t) a->data % 16 != 0 || (uintptr_t) mul->data % 16 != 0 ||
-            ggml_cuda_ranges_overlap(mul, g) || ggml_cuda_ranges_overlap(mul, a)) {
+            // each thread reads its 4 values of g and a before writing the same 4: an exact alias is safe
+            (ggml_cuda_ranges_overlap(mul, g) && !ggml_cuda_is_exact_alias(mul, g)) ||
+            (ggml_cuda_ranges_overlap(mul, a) && !ggml_cuda_is_exact_alias(mul, a))) {
         return false;
     }
     const ggml_op ops[] = { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL };
@@ -3650,7 +3666,9 @@ static bool ggml_cuda_match_qwen4_gdn_out(const ggml_cgraph * cgraph, int i, qwe
             !ggml_is_contiguous(w) || ggml_nelements(w) != 128 || w->ne[0] != 128 || (uintptr_t) w->data % 16 != 0 ||
             !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, x) || (uintptr_t) mul->data % 16 != 0 ||
             x->ne[1]*x->ne[2]*x->ne[3] > 64*SHEXP_GATE_MAX_T || x->ne[2]*x->ne[3] > SHEXP_GATE_MAX_T ||
-            ggml_cuda_ranges_overlap(mul, x) || ggml_cuda_ranges_overlap(mul, z) || ggml_cuda_ranges_overlap(mul, w)) {
+            // each lane reads its 4 values of x and z before writing the same 4: an exact alias is safe
+            (ggml_cuda_ranges_overlap(mul, x) && !ggml_cuda_is_exact_alias(mul, x)) ||
+            (ggml_cuda_ranges_overlap(mul, z) && !ggml_cuda_is_exact_alias(mul, z)) || ggml_cuda_ranges_overlap(mul, w)) {
         return false;
     }
     const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };

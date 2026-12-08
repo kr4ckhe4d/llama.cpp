@@ -5904,8 +5904,9 @@ struct test_qwen4_gdn_out : public test_case {
 struct test_qwen4_attn_gate : public test_case {
     const int64_t n_tokens;
     const bool    mm;   // false: no matmul after it
+    const bool    alias; // the gate multiply in place, so the fused output aliases the attention result
 
-    test_qwen4_attn_gate(int64_t n_tokens = 1, bool mm = true) : n_tokens(n_tokens), mm(mm) {}
+    test_qwen4_attn_gate(int64_t n_tokens = 1, bool mm = true, bool alias = false) : n_tokens(n_tokens), mm(mm), alias(alias) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5913,7 +5914,7 @@ struct test_qwen4_attn_gate : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(n_tokens, mm);
+        return alias ? VARS_TO_STR3(n_tokens, mm, alias) : VARS_TO_STR2(n_tokens, mm);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5928,7 +5929,10 @@ struct test_qwen4_attn_gate : public test_case {
         ggml_tensor * gate = ggml_cont_2d(ctx, gv, d*H, n_tokens);
         ggml_tensor * attn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H, n_tokens);
         ggml_set_name(attn, "attn");
-        ggml_tensor * gated = ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate));
+        if (alias) {
+            attn = ggml_scale(ctx, attn, 1.0f);   // computed (and ordered before the CONT), so MUL can run in place
+        }
+        ggml_tensor * gated = alias ? ggml_mul_inplace(ctx, attn, ggml_sigmoid(ctx, gate)) : ggml_mul(ctx, attn, ggml_sigmoid(ctx, gate));
         ggml_tensor * out;
         if (mm) {
             ggml_tensor * wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, d*H, 64);
@@ -14490,6 +14494,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
         test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, false));
+    }
+    // the fused output written in place over the attention result, as the allocator does since 866dc60a3 (GDN_OUT's
+    // in-place form needs its intermediate nodes as views, which no fusion accepts, so only the model checks it)
+    for (int64_t n_tokens : { 1, 3, 8 }) {
+        for (bool mm : { true, false }) {
+            test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, mm, true));
+        }
     }
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K }) {
         for (int64_t n : { 1, 2, 3, 4, 5 }) {
