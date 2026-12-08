@@ -815,12 +815,27 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 }
 
 // returns whether the write (out) nodes overwrite the read nodes in operation
+// a and b address the same elements in the same layout (strides of size-1 dims do not matter): a fused kernel
+// that reads each element before writing the same element may then write in place over b
+static bool ggml_cuda_is_exact_alias(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data != b->data || a->type != b->type) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (a->ne[i] != b->ne[i] || (a->ne[i] > 1 && a->nb[i] != b->nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
                                                  const int           node_count,
                                                  const int *         out_nodes,
                                                  const int           out_count,
-                                                 const bool          is_topk_moe = false) {
+                                                 const bool          is_topk_moe = false,
+                                                 const ggml_tensor * src_may_alias = nullptr) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -854,6 +869,12 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
                 if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
+                    continue;
+                }
+
+                // an input the fused kernel reads element by element before writing the same element: an exact
+                // alias of the destination is safe (the allocator computes ops in place on reshaped parents)
+                if (src == src_may_alias && ggml_cuda_is_exact_alias(dst, src)) {
                     continue;
                 }
 
@@ -1095,7 +1116,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+            // each block sums its row before any thread writes, then a thread writes only the pair it read
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, false,
+                                                        rms_norm->src[0]);
         }
         return false;
     }
