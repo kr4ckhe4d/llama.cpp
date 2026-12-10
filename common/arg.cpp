@@ -4893,6 +4893,13 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
 
+    args.push_back(common_arg(
+        {"router-exec"}, "PATH",
+        "in server router mode, start this program instead of llama-server for this model; it gets the same arguments "
+        "and must speak the router's stdin/stdout protocol (a shim that runs another engine)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ROUTER_EXEC).set_preset_only());
+
     // args.push_back(common_arg(
     //     {"pin"},
     //     "in server router mode, do not unload this model if models_max is exceeded",
