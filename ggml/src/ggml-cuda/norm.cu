@@ -745,6 +745,55 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
     return true;
 }
 
+#define RMS_NORM_Q8_LAUNCH(BLOCK_SIZE, VPT) \
+    do { \
+        const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+        ggml_cuda_kernel_launch(rms_norm_f32<float, BLOCK_SIZE, VPT, true, true, false, false, float, block_q8_1>, launch_params, \
+            x, dst, ncols, 1, 1, stride_row, (int64_t) 0, (int64_t) 0, eps, \
+            mul, (int64_t) 0, (int64_t) 0, (int64_t) 0, mul_ncols_packed, one, one, one, \
+            (const float *) nullptr, (int64_t) 0, (int64_t) 0, (int64_t) 0, zero, zero, zero, zero, 1.0f, convert); \
+    } while (0)
+
+// RMS_NORM(x) * w on rows of x (one channel and sample, w one row), and the q8_1 copy of the result: the float4
+// launches rms_norm_f32_dispatch picks, with T_convert = block_q8_1
+static void rms_norm_mul_q8_f32_cuda(const float * x, const float * mul, float * dst, block_q8_1 * yq, const int ncols,
+        const int nrows, const int64_t stride_row, const float eps, cudaStream_t stream) {
+    const dim3  blocks_num(nrows, 1, 1);
+    const uint3 one              = init_fastdiv_values(1);
+    const uint3 zero             = make_uint3(0, 0, 0);
+    const uint3 mul_ncols_packed = init_fastdiv_values(ncols);
+    const rms_norm_convert_dst<block_q8_1> convert{ yq, ncols / QK8_1, 0, 0 };
+    const int   n4               = ncols / 4;
+    if (n4 <= 32) {
+        RMS_NORM_Q8_LAUNCH(32,   1);
+    } else if (n4 <= 128) {
+        RMS_NORM_Q8_LAUNCH(128,  1);
+    } else if (n4 <= 256) {
+        RMS_NORM_Q8_LAUNCH(256,  1);
+    } else if (n4 <= 512) {
+        RMS_NORM_Q8_LAUNCH(512,  1);
+    } else if (n4 <= 1024) {
+        RMS_NORM_Q8_LAUNCH(1024, 1);
+    } else {
+        GGML_ASSERT(n4 <= 4096);
+        RMS_NORM_Q8_LAUNCH(1024, 4);
+    }
+}
+#undef RMS_NORM_Q8_LAUNCH
+
+bool ggml_cuda_rms_norm_q8_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul_tensor) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul_tensor->src[0] == rms_norm ? mul_tensor->src[1] : mul_tensor->src[0];
+    const int64_t ncols = x->ne[0];
+    // the float4 path of rms_norm_f32_dispatch with ncols4 % 32 == 0 (whole warps in each pass), rows only
+    return x->type == GGML_TYPE_F32 && rms_norm->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32 &&
+        w->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[2] == 1 && x->ne[3] == 1 &&
+        ncols % 128 == 0 && ncols / 4 <= 4096 && ggml_cuda_is_aligned(x, 16) && x->nb[1] % 16 == 0 &&
+        ggml_is_contiguous(mul_tensor) && (uintptr_t) mul_tensor->data % 16 == 0 &&
+        w->ne[0] == ncols && ggml_nrows(w) == 1 && w->nb[0] == sizeof(float) && ggml_cuda_is_aligned(w, 16);
+}
+
 // calls launch with the data of dst as float * or nv_bfloat16 *, the output types of the RMS_NORM kernels
 template <typename F>
 static void rms_norm_launch_typed(ggml_tensor * dst, const F & launch) {
@@ -950,11 +999,20 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, void * q8_out) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
 
     memcpy(&eps, dst->op_params, sizeof(float));
+
+    if (q8_out != nullptr) {
+        GGML_ASSERT(ggml_cuda_rms_norm_q8_supported(dst, mul_tensor));
+        const ggml_tensor * w = mul_tensor->src[0] == dst ? mul_tensor->src[1] : mul_tensor->src[0];
+        rms_norm_mul_q8_f32_cuda((const float *) rms_norm_src->data, (const float *) w->data, (float *) mul_tensor->data,
+            (block_q8_1 *) q8_out, (int) rms_norm_src->ne[0], (int) rms_norm_src->ne[1],
+            rms_norm_src->nb[1] / sizeof(float), eps, ctx.stream());
+        return;
+    }
 
     const ggml_tensor * mul_src = nullptr;
 

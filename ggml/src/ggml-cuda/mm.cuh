@@ -36,6 +36,7 @@ struct ggml_cuda_mm_fusion_args_device {
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
     int shared_channel_y = -1;  // mixed-type shared channel (see mul_mat_vec_q): its input channel, -1 = as routed
+    uint32_t gate_stride_row = 0;  // mixed-type gate (mul_mat_vec_q's type_g): row stride of gate in its own blocks
     int n_extra = 0;
     const void * x_extra[3] = {};
     void * dst_extra[3] = {};

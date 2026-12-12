@@ -167,6 +167,8 @@ enum ggml_cuda_rdna4_opt {
     GGML_CUDA_RDNA4_OPT_GDN_CONV,       // gdn_conv: the GDN convolution step with the norms
     GGML_CUDA_RDNA4_OPT_GDN_OUT,        // gdn_out: the GDN gated norm with ssm_out's q8_1 input
     GGML_CUDA_RDNA4_OPT_ATTN_GATE,      // attn_gate: the attention output gate with attn_output's q8_1 input
+    GGML_CUDA_RDNA4_OPT_GLU_MIXED,      // glu_mixed: gate+up+GLU in one mul_mat_vec_q when gate and up differ in type
+    GGML_CUDA_RDNA4_OPT_NORM_Q8,        // norm_q8: rms_norm*w writes the next matmul's q8_1 input
     GGML_CUDA_RDNA4_OPT_COUNT,
 };
 
