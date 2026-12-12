@@ -187,6 +187,7 @@ uint32_t ggml_cuda_rdna4_off_mask() {
         static const char * names[GGML_CUDA_RDNA4_OPT_COUNT] = {
             "small_k", "fa_sparse", "q8_1_cache", "glu_multi", "q8_out", "hc_mix", "hc_post_mix", "hc_pre_q8",
             "hc_mix_narrow", "kpool", "shexp_gate", "moe9", "gdn_prep", "gdn_conv", "gdn_out", "attn_gate",
+            "glu_mixed", "norm_q8",
         };
         static_assert(GGML_CUDA_RDNA4_OPT_COUNT <= 32, "mask is 32 bits");
         uint32_t m = 0;
@@ -3015,6 +3016,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     }
 
     return true;
+}
+
+bool ggml_cuda_compute_forward_node(ggml_backend_cuda_context & ctx, ggml_tensor * node) {
+    return ggml_cuda_compute_forward(ctx, node);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

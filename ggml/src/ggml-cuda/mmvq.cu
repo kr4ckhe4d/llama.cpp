@@ -833,7 +833,11 @@ static __device__ __forceinline__ void mmvq_k_loop(
 
 // type_sh != GGML_TYPE_COUNT: the last channel (blockIdx.y) is a shared expert with weights of type type_sh
 // (fusion.shared_up, and fusion.shared_gate if gated), input channel fusion.shared_channel_y, output fusion.shared_dst
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, ggml_type type_sh = GGML_TYPE_COUNT>
+// type_g != GGML_TYPE_COUNT (has_fusion only): the gate (fusion.gate) has its own weight type, a contiguous matrix with
+// rows fusion.gate_stride_row blocks apart; its K loop runs after the up's with the launched block shape, which must be
+// the shape the gate's own launch would have (see ggml_cuda_mmvq_mixed_gate_supported)
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, ggml_type type_sh = GGML_TYPE_COUNT,
+          ggml_type type_g = GGML_TYPE_COUNT>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -972,7 +976,15 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
-    if constexpr (mixed_sh) {
+    static_assert(type_g == GGML_TYPE_COUNT || (has_fusion && !mixed_sh), "a mixed-type gate needs fusion");
+    if constexpr (type_g != GGML_TYPE_COUNT) {
+        // the up rows, then the gate rows with the gate's type: each partial sum as in the two unfused launches
+        constexpr int qk_g = ggml_cuda_type_traits<type_g>::qk;
+        mmvq_k_loop<type, ncols_dst, nwarps, rows_per_cuda_block, false>(vx, nullptr, false, y, stride_col_y,
+            kbx_offset, stride_row_x, blocks_per_row_x, tmp, tmp_gate);
+        mmvq_k_loop<type_g, ncols_dst, nwarps, rows_per_cuda_block, false>(vgate, nullptr, false, y, stride_col_y,
+            row0*fusion.gate_stride_row, fusion.gate_stride_row, ncols_x / qk_g, tmp_gate, tmp);
+    } else if constexpr (mixed_sh) {
         if (shared_expert) {
             constexpr int qk_sh = ggml_cuda_type_traits<type_sh>::qk;
             const uint32_t stride_row_sh = ncols_x / qk_sh;  // contiguous [ncols_x, nrows] matrix
@@ -1750,6 +1762,107 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
+// ---- gate + up + GLU with different gate and up weight types (RDNA4, glu_mixed in GGML_CUDA_RDNA4_OFF) ----
+// unsloth's dynamic quants pick each matrix's type separately, e.g. Qwen3.8-27B UD-Q6_K_XL pairs a Q6_K gate with a
+// Q8_0 up in 27 of 64 FFN layers; upstream's fusion wants one type, so those layers ran gate, up and the GLU as three
+// launches. On RDNA4 Q4_K, Q5_K, Q6_K and Q8_0 get the same block shape (8 warps on one row at one column, 4 warps on
+// two rows at 2-4), so one kernel can run each matrix's K loop exactly as its own launch does.
+static bool mmvq_mixed_gate_type(const ggml_type t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q8_0;
+}
+
+template <ggml_type t>
+static bool mmvq_mixed_gate_shape_ok(const int64_t ncols_x, const int ncols_dst) {
+    constexpr int qk  = ggml_cuda_type_traits<t>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<t>::qi;
+    constexpr int vdr = get_vdr_mmvq(t);
+    constexpr int blocks_per_iter_1warp = vdr * 32 / qi;
+    if (ncols_x % qk != 0) {
+        return false;
+    }
+    // small_k (see should_use_small_k) never picks a row a warp needs more than one pass for: stay clear of it
+    return ncols_x / qk > blocks_per_iter_1warp &&
+        calc_nwarps(t, ncols_dst, MMVQ_PARAMETERS_RDNA4) == calc_nwarps(GGML_TYPE_Q8_0, ncols_dst, MMVQ_PARAMETERS_RDNA4) &&
+        calc_rows_per_block(t, ncols_dst, MMVQ_PARAMETERS_RDNA4) == calc_rows_per_block(GGML_TYPE_Q8_0, ncols_dst, MMVQ_PARAMETERS_RDNA4);
+}
+
+static bool mmvq_mixed_gate_shape_ok(const ggml_type t, const int64_t ncols_x, const int ncols_dst) {
+    switch (t) {
+        case GGML_TYPE_Q4_K: return mmvq_mixed_gate_shape_ok<GGML_TYPE_Q4_K>(ncols_x, ncols_dst);
+        case GGML_TYPE_Q5_K: return mmvq_mixed_gate_shape_ok<GGML_TYPE_Q5_K>(ncols_x, ncols_dst);
+        case GGML_TYPE_Q6_K: return mmvq_mixed_gate_shape_ok<GGML_TYPE_Q6_K>(ncols_x, ncols_dst);
+        case GGML_TYPE_Q8_0: return mmvq_mixed_gate_shape_ok<GGML_TYPE_Q8_0>(ncols_x, ncols_dst);
+        default:             return false;
+    }
+}
+
+bool ggml_cuda_mmvq_mixed_gate_supported(const ggml_type type, const ggml_type type_gate, const int64_t ncols_x,
+        const int64_t ncols_dst, const int cc) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GLU_MIXED, cc) && type != type_gate &&
+        mmvq_mixed_gate_type(type) && mmvq_mixed_gate_type(type_gate) && ncols_dst >= 1 && ncols_dst <= 4 &&
+        get_device_table_id(cc) == MMVQ_PARAMETERS_RDNA4 &&
+        mmvq_mixed_gate_shape_ok(type, ncols_x, (int) ncols_dst) && mmvq_mixed_gate_shape_ok(type_gate, ncols_x, (int) ncols_dst);
+}
+
+template <ggml_type type, ggml_type type_g, int c_ncols_dst>
+static void mul_mat_vec_q_mixed_gate_launch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        cudaStream_t stream) {
+    if constexpr (type == type_g) {
+        GGML_ABORT("same types take the plain fused launch");
+    } else {
+        const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+        const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, 1, 1, warp_size, MMVQ_PARAMETERS_RDNA4);
+        const uint3 one = init_fastdiv_values(1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dims.first, dims.second, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, false, false, GGML_TYPE_COUNT, type_g>, launch_params,
+            vx, vy, (const int32_t *) nullptr, fusion, dst, (uint32_t) ncols_x, make_uint3(0, 0, 0), (uint32_t) stride_row_x,
+            (uint32_t) stride_col_y, (uint32_t) stride_col_dst, one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u);
+    }
+}
+
+template <ggml_type type, ggml_type type_g>
+static void mul_mat_vec_q_mixed_gate_ncols(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols_dst, const int stride_row_x, const int stride_col_y,
+        const int stride_col_dst, cudaStream_t stream) {
+    switch (ncols_dst) {
+        case 1: mul_mat_vec_q_mixed_gate_launch<type, type_g, 1>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case 2: mul_mat_vec_q_mixed_gate_launch<type, type_g, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case 3: mul_mat_vec_q_mixed_gate_launch<type, type_g, 3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case 4: mul_mat_vec_q_mixed_gate_launch<type, type_g, 4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+template <ggml_type type>
+static void mul_mat_vec_q_mixed_gate_switch_g(
+        const ggml_type type_g, const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion,
+        float * dst, const int ncols_x, const int nrows_x, const int ncols_dst, const int stride_row_x,
+        const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
+    switch (type_g) {
+        case GGML_TYPE_Q4_K: mul_mat_vec_q_mixed_gate_ncols<type, GGML_TYPE_Q4_K>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q5_K: mul_mat_vec_q_mixed_gate_ncols<type, GGML_TYPE_Q5_K>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q6_K: mul_mat_vec_q_mixed_gate_ncols<type, GGML_TYPE_Q6_K>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q8_0: mul_mat_vec_q_mixed_gate_ncols<type, GGML_TYPE_Q8_0>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+static void mul_mat_vec_q_mixed_gate(
+        const ggml_type type, const ggml_type type_g, const void * vx, const void * vy,
+        const ggml_cuda_mm_fusion_args_device & fusion, float * dst, const int ncols_x, const int nrows_x,
+        const int ncols_dst, const int stride_row_x, const int stride_col_y, const int stride_col_dst, cudaStream_t stream) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: mul_mat_vec_q_mixed_gate_switch_g<GGML_TYPE_Q4_K>(type_g, vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q5_K: mul_mat_vec_q_mixed_gate_switch_g<GGML_TYPE_Q5_K>(type_g, vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q6_K: mul_mat_vec_q_mixed_gate_switch_g<GGML_TYPE_Q6_K>(type_g, vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case GGML_TYPE_Q8_0: mul_mat_vec_q_mixed_gate_switch_g<GGML_TYPE_Q8_0>(type_g, vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -1963,7 +2076,18 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.x_bias = fusion->x_bias->data;
         }
         if (fusion->gate) {
-            GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
+            if (fusion->gate->type != src0->type) {
+                const int cc_g = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                GGML_ASSERT(!ids && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+                            !fusion->shared_up);
+                GGML_ASSERT(ggml_cuda_mmvq_mixed_gate_supported(src0->type, fusion->gate->type, ne00, ne11, cc_g));
+                GGML_ASSERT(ggml_is_contiguous(fusion->gate) && ggml_is_matrix(fusion->gate) && ggml_is_matrix(src0) &&
+                            ggml_is_contiguous(src0) && fusion->gate->ne[0] == ne00 && fusion->gate->ne[1] == ne01 &&
+                            ne12 == 1 && ne13 == 1);
+                fusion_local.gate_stride_row = fusion->gate->nb[1] / ggml_type_size(fusion->gate->type);
+            } else {
+                GGML_ASSERT(ggml_are_same_stride(fusion->gate, src0));
+            }
             fusion_local.gate = fusion->gate->data;
         }
         if (fusion->gate_bias) {
@@ -2040,6 +2164,12 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    if (fusion && fusion->gate && fusion->gate->type != src0->type) {
+        mul_mat_vec_q_mixed_gate(src0->type, fusion->gate->type, src0->data, src1_q8_1, fusion_local, dst_d, ne00, ne01,
+            ncols_dst, s01, stride_col_y, stride_col_dst, stream);
+        return;
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,

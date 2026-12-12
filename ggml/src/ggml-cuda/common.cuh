@@ -1417,6 +1417,8 @@ enum ggml_cuda_rdna4_opt {
     GGML_CUDA_RDNA4_OPT_GDN_CONV,       // gdn_conv: the GDN convolution step with the norms
     GGML_CUDA_RDNA4_OPT_GDN_OUT,        // gdn_out: the GDN gated norm with ssm_out's q8_1 input
     GGML_CUDA_RDNA4_OPT_ATTN_GATE,      // attn_gate: the attention output gate with attn_output's q8_1 input
+    GGML_CUDA_RDNA4_OPT_GLU_MIXED,      // glu_mixed: gate+up+GLU in one mul_mat_vec_q when gate and up differ in type
+    GGML_CUDA_RDNA4_OPT_NORM_Q8,        // norm_q8: rms_norm*w writes the next matmul's q8_1 input
     GGML_CUDA_RDNA4_OPT_COUNT,
 };
 
@@ -1852,6 +1854,7 @@ struct ggml_cuda_mm_fusion_args_device {
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
     int shared_channel_y = -1;  // mixed-type shared channel (see mul_mat_vec_q): its input channel, -1 = as routed
+    uint32_t gate_stride_row = 0;  // mixed-type gate (mul_mat_vec_q's type_g): row stride of gate in its own blocks
     int n_extra = 0;
     const void * x_extra[3] = {};
     float * dst_extra[3] = {};

@@ -1344,14 +1344,16 @@ void ggml_cuda_op_qwen4_gdn_conv_qk(ggml_backend_cuda_context & ctx, const ggml_
             q_eps, q_scale, k_eps, k_scale, n_t);
 }
 
-// ---- Qwen4 GDN layer output ----
-// build_norm_gated: MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) on 128-wide rows, which runs as rms_norm_f32<float, 32, 1,
-// vec, mul> (a 32-thread block per row, a float4 per thread) and unary_gated_op_kernel<op_sigmoid>; then ssm_out's
-// mul_mat_vec_q quantizes the result with quantize_q8_1. Here a warp per row does all three with the same arithmetic.
-// The q8_1 copy goes into a q8_1 cache slot (yq, nullptr if none) that the matmul then finds.
+// ---- Qwen4 / Qwen3.5 GDN layer output ----
+// build_norm_gated: MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) (qwen4exp) or SILU(z) (qwen35, qwen35moe, qwen3next) on
+// 128-wide rows, which runs as rms_norm_f32<float, 32, 1, vec, mul> (a 32-thread block per row, a float4 per thread)
+// and unary_gated_op_kernel<op_sigmoid or op_silu>; then ssm_out's mul_mat_vec_q quantizes the result with
+// quantize_q8_1. Here a warp per row does all three with the same arithmetic. The q8_1 copy goes into a q8_1 cache
+// slot (yq, nullptr if none) that the matmul then finds.
 static constexpr int GDN_OUT_COLS  = 128;
 static constexpr int GDN_OUT_WARPS = 8;
 
+template <bool silu>
 static __global__ void __launch_bounds__(32*GDN_OUT_WARPS) qwen4_gdn_out_gate(
         const float * x, const int64_t xs1, const int64_t xs2, const int64_t xs3, const int n1, const int n2,
         const float * w, const float * z, const int64_t zs1, const int64_t zs2, const int64_t zs3, const float eps,
@@ -1383,12 +1385,19 @@ static __global__ void __launch_bounds__(32*GDN_OUT_WARPS) qwen4_gdn_out_gate(
     rr.z *= m.z;
     rr.w *= m.w;
 
-    // unary_gated: op_sigmoid(z) * normed
+    // unary_gated: op_sigmoid(z) * normed, or op_silu(z) * normed (ggml_cuda_op_silu_single)
     float4 o;
-    o.x = (1.0f / (1.0f + expf(-zz.x))) * rr.x;
-    o.y = (1.0f / (1.0f + expf(-zz.y))) * rr.y;
-    o.z = (1.0f / (1.0f + expf(-zz.z))) * rr.z;
-    o.w = (1.0f / (1.0f + expf(-zz.w))) * rr.w;
+    if constexpr (silu) {
+        o.x = (zz.x / (1.0f + expf(-zz.x))) * rr.x;
+        o.y = (zz.y / (1.0f + expf(-zz.y))) * rr.y;
+        o.z = (zz.z / (1.0f + expf(-zz.z))) * rr.z;
+        o.w = (zz.w / (1.0f + expf(-zz.w))) * rr.w;
+    } else {
+        o.x = (1.0f / (1.0f + expf(-zz.x))) * rr.x;
+        o.y = (1.0f / (1.0f + expf(-zz.y))) * rr.y;
+        o.z = (1.0f / (1.0f + expf(-zz.z))) * rr.z;
+        o.w = (1.0f / (1.0f + expf(-zz.w))) * rr.w;
+    }
     ((float4 *) (dst + (int64_t) r*GDN_OUT_COLS))[lane] = o;
 
     if (yq == nullptr) {
@@ -1444,7 +1453,9 @@ void ggml_cuda_op_qwen4_gdn_out(ggml_backend_cuda_context & ctx, const ggml_tens
         }
     }
     const int nb = (n_rows + GDN_OUT_WARPS - 1) / GDN_OUT_WARPS;
-    ggml_cuda_kernel_launch(qwen4_gdn_out_gate,
+    const bool silu = ggml_get_unary_op(sig) == GGML_UNARY_OP_SILU;
+    GGML_ASSERT(silu || ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID);
+    ggml_cuda_kernel_launch(silu ? qwen4_gdn_out_gate<true> : qwen4_gdn_out_gate<false>,
             ggml_cuda_kernel_launch_params(dim3(nb, 1, 1), dim3(32*GDN_OUT_WARPS, 1, 1), 0, stream),
             (const float *) x->data, (int64_t) (x->nb[1]/ts), (int64_t) (x->nb[2]/ts), (int64_t) (x->nb[3]/ts),
             (int) x->ne[1], (int) x->ne[2], (const float *) w->data,

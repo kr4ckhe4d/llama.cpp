@@ -14,6 +14,10 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+
+// one node through the regular (unfused) op, defined in ggml-cuda.cu; for fusions that must run a node the graph
+// placed inside their pattern first
+bool ggml_cuda_compute_forward_node(ggml_backend_cuda_context & ctx, ggml_tensor * node);
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -208,6 +212,38 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     return use_mul_mat_vec_q;
+}
+
+// gate + up + GLU at 1-4 columns where gate and up have different weight types (RDNA4, glu_mixed in
+// GGML_CUDA_RDNA4_OFF): one mul_mat_vec_q runs both K loops (ggml_cuda_mmvq_mixed_gate_supported). Dense 2D weights
+// only; at 2-4 columns also needs glu_multi, the fused path those widths take.
+static bool ggml_cuda_should_fuse_mul_mat_mixed_gate(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+            glu->src[0] != gate || glu->src[1] != up || ggml_get_op_params_i32(glu, 1) != 0 ||
+            (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU && ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU) ||
+            ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0) || up->src[1] != gate->src[1]) {
+        return false;
+    }
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * wg = gate->src[0];
+    const ggml_tensor * x  = up->src[1];
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (wu->type == wg->type || !ggml_is_matrix(wu) || !ggml_is_matrix(wg) || !ggml_is_contiguous(wu) ||
+            !ggml_is_contiguous(wg) || wu->ne[0] != wg->ne[0] || wu->ne[1] != wg->ne[1] ||
+            !wu->buffer || !wg->buffer || ggml_backend_buffer_get_usage(wu->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            ggml_backend_buffer_get_usage(wg->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 ||
+            x->ne[2] != 1 || x->ne[3] != 1 || up->ne[1] < 1 || up->ne[1] > 4 ||
+            (up->ne[1] > 1 && !mmvq_glu_multi_enabled(device)) ||
+            !ggml_cuda_should_use_mmvq(wu->type, cc, x->ne[1]) || !ggml_cuda_should_use_mmvq(wg->type, cc, x->ne[1]) ||
+            // only where both matmuls would run mul_mat_vec_q on their own (few-row MMQ takes e.g. Q5_K at 3 columns,
+            // a hint may take another path): the fused kernel then reproduces them exactly
+            ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE ||
+            ggml_cuda_should_use_mmq_few(wu, x, nullptr, up, cc) || ggml_cuda_should_use_mmq_few(wg, x, nullptr, gate, cc)) {
+        return false;
+    }
+    return ggml_cuda_mmvq_mixed_gate_supported(wu->type, wg->type, wu->ne[0], up->ne[1], cc);
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
@@ -1101,7 +1137,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu) || ggml_cuda_should_fuse_mul_mat_mixed_gate(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
             const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
             int out_nodes[] = { node_idx + 2 };
@@ -3172,6 +3208,23 @@ static void * ggml_cuda_glu_q8_out(ggml_backend_cuda_context * cuda_ctx, const g
     return cuda_ctx->q8_1_cache.reserve(s1, s1->ne[0], size, cuda_ctx->stream());
 }
 
+// norm_q8 in GGML_CUDA_RDNA4_OFF: RMS_NORM * w writes the q8_1 input of the quantized matmul that reads it next (the
+// layer norms before attention/GDN and the FFN of dense models), or nullptr
+static void * ggml_cuda_norm_q8_out(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int mul_idx) {
+    const ggml_tensor * mul = cgraph->nodes[mul_idx];
+    if (!ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_NORM_Q8, ggml_cuda_info().devices[cuda_ctx->device].cc) ||
+            !cuda_ctx->q8_1_cache.enabled || mul->ne[0] % MATRIX_ROW_PADDING != 0 ||
+            !ggml_cuda_rms_norm_q8_supported(cgraph->nodes[mul_idx - 1], mul)) {
+        return nullptr;
+    }
+    const ggml_tensor * s1 = ggml_cuda_find_q8_consumer(cgraph, mul_idx, mul, 32, 8);
+    if (s1 == nullptr) {
+        return nullptr;
+    }
+    const size_t size = ggml_nrows(s1) * (s1->ne[0]/QK8_1) * sizeof(block_q8_1);
+    return cuda_ctx->q8_1_cache.reserve(s1, s1->ne[0], size, cuda_ctx->stream());
+}
+
 // kpool in GGML_CUDA_RDNA4_OFF
 static bool kpool_fusion_enabled(int device) {
     return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_KPOOL, ggml_cuda_info().devices[device].cc);
@@ -3624,11 +3677,13 @@ static bool gdn_out_fusion_enabled(int device) {
     return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_GDN_OUT, ggml_cuda_info().devices[device].cc);
 }
 
-// qwen4exp GDN output, build_norm_gated: RMS_NORM(x) MUL(., w) [views] UNARY(SIGMOID, z) MUL(norm, sig), on 128-wide
+// GDN output, build_norm_gated: RMS_NORM(x) MUL(., w) [views] UNARY(SIGMOID, z) MUL(norm, sig) (qwen4exp), or
+// UNARY(SILU, z) (qwen35, qwen35moe, qwen3next), on 128-wide
 // rows; then, after views, the ssm_out MUL_MAT reading the result (mm = -1 if not found: the fusion runs without
 // writing the q8_1 copy)
 struct qwen4_gdn_out_match {
     int sig, mul, mm;
+    int pre;   // qwen35: the z projection (MUL_MAT) the graph places between the norm and the gate, run first; -1 if none
 };
 
 static bool ggml_cuda_match_qwen4_gdn_out(const ggml_cgraph * cgraph, int i, qwen4_gdn_out_match & m) {
@@ -3642,15 +3697,25 @@ static bool ggml_cuda_match_qwen4_gdn_out(const ggml_cgraph * cgraph, int i, qwe
         return false;
     }
     int j = i + 2;
-    while (j < n && j < i + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
-        ++j;
+    m.pre = -1;
+    while (j < n && j < i + 8) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            ++j;
+        } else if (t->op == GGML_OP_MUL_MAT && m.pre < 0) {
+            m.pre = j++;
+        } else {
+            break;
+        }
     }
     if (j + 1 >= n) {
         return false;
     }
     const ggml_tensor * sig = cgraph->nodes[j];
     const ggml_tensor * mul = cgraph->nodes[j + 1];
-    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+    if (sig->op != GGML_OP_UNARY ||
+            (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID && ggml_get_unary_op(sig) != GGML_UNARY_OP_SILU) ||
+            mul->op != GGML_OP_MUL ||
             !((mul->src[0] == mw && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == mw))) {
         return false;
     }
@@ -3659,6 +3724,19 @@ static bool ggml_cuda_match_qwen4_gdn_out(const ggml_cgraph * cgraph, int i, qwe
     const ggml_tensor * x = rn->src[0];
     const ggml_tensor * w = mw->src[0] == rn ? mw->src[1] : mw->src[0];
     const ggml_tensor * z = sig->src[0];
+    if (m.pre >= 0) {
+        // the matmul must produce z (seen through views) and must not read the norm or overwrite x or w, which the
+        // fused kernel reads after it
+        const ggml_tensor * pre = cgraph->nodes[m.pre];
+        const ggml_tensor * zb  = z;
+        while (zb->view_src && zb != pre) {
+            zb = zb->view_src;
+        }
+        if (zb != pre || pre->src[0] == rn || pre->src[0] == mw || pre->src[1] == rn || pre->src[1] == mw ||
+                ggml_cuda_ranges_overlap(pre, x) || ggml_cuda_ranges_overlap(pre, w)) {
+            return false;
+        }
+    }
     if (x->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || rn->type != GGML_TYPE_F32 ||
             mw->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
             x->ne[0] != 128 || x->nb[0] != sizeof(float) || !ggml_cuda_is_aligned(x, 16) ||
@@ -4052,6 +4130,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (node->op == GGML_OP_RMS_NORM && gdn_out_fusion_enabled(cuda_ctx->device)) {
             qwen4_gdn_out_match m;
             if (ggml_cuda_match_qwen4_gdn_out(cgraph, i, m)) {
+                if (m.pre >= 0) {
+                    GGML_ASSERT(ggml_cuda_compute_forward_node(*cuda_ctx, cgraph->nodes[m.pre]));
+                }
                 ggml_cuda_op_qwen4_gdn_out(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[m.sig],
                         cgraph->nodes[m.mul], m.mm >= 0 ? cgraph->nodes[m.mm]->src[1] : nullptr);
                 return m.mul - i;
@@ -4689,7 +4770,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], ggml_cuda_norm_q8_out(cuda_ctx, cgraph, i + 1));
         return 1;
     }
 

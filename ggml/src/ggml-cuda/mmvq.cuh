@@ -4,6 +4,9 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+// RDNA4: a fused gate+up+GLU mul_mat_vec_q can take a gate of another weight type (see mmvq.cu)
+bool ggml_cuda_mmvq_mixed_gate_supported(ggml_type type, ggml_type type_gate, int64_t ncols_x, int64_t ncols_dst, int cc);
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);

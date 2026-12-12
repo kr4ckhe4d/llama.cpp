@@ -5851,12 +5851,15 @@ struct test_qwen4_kpool : public test_case {
 };
 
 // the qwen4exp GDN output: gated norm MUL(MUL(RMS_NORM(x), w), SIGMOID(z)) then the ssm_out matmul (Q8_0); fused for
-// 1..8 tokens, the fused kernel also writing the matmul's q8_1 input
+// 1..8 tokens, the fused kernel also writing the matmul's q8_1 input. silu: qwen35's SILU(z) gate instead
 struct test_qwen4_gdn_out : public test_case {
     const int64_t n_tokens;
     const bool    mm;   // false: no matmul after it (the f32 result is the output)
+    const bool    silu;
+    const bool    zmm;  // z from a matmul the graph places between the norm and the gate (qwen35's z projection)
 
-    test_qwen4_gdn_out(int64_t n_tokens = 1, bool mm = true) : n_tokens(n_tokens), mm(mm) {}
+    test_qwen4_gdn_out(int64_t n_tokens = 1, bool mm = true, bool silu = false, bool zmm = false)
+        : n_tokens(n_tokens), mm(mm), silu(silu), zmm(zmm) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5864,7 +5867,7 @@ struct test_qwen4_gdn_out : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(n_tokens, mm);
+        return VARS_TO_STR4(n_tokens, mm, silu, zmm);
     }
 
     bool run_whole_graph() override { return true; }
@@ -5878,13 +5881,22 @@ struct test_qwen4_gdn_out : public test_case {
         ggml_set_name(xs, "gdn_result");
         ggml_tensor * x = ggml_view_4d(ctx, xs, d, H, n_tokens, 1, d*sizeof(float), d*H*sizeof(float),
                                        d*H*n_tokens*sizeof(float), 0);
-        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H, n_tokens);
+        ggml_tensor * z;
+        if (zmm) {
+            ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, n_tokens);
+            ggml_set_name(inp, "layer_in");
+            ggml_tensor * wz = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, d*H);
+            ggml_set_name(wz, "wqkv_gate");
+            z = ggml_mul_mat(ctx, wz, inp);
+        } else {
+            z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d*H, n_tokens);
+        }
         ggml_set_name(z, "z");
         ggml_tensor * z4 = ggml_view_4d(ctx, z, d, H, n_tokens, 1, d*sizeof(float), z->nb[1], z->nb[1]*n_tokens, 0);
         ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
         ggml_set_name(w, "ssm_norm");
         ggml_tensor * nrm   = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
-        ggml_tensor * gated = ggml_mul(ctx, nrm, ggml_sigmoid(ctx, z4));
+        ggml_tensor * gated = ggml_mul(ctx, nrm, silu ? ggml_silu(ctx, z4) : ggml_sigmoid(ctx, z4));
         ggml_tensor * flat  = ggml_reshape_2d(ctx, gated, d*H, n_tokens);
         ggml_tensor * out;
         if (mm) {
@@ -9104,6 +9116,38 @@ struct test_ffn_q8_handoff : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, 8, skip);
+    }
+};
+
+// a dense FFN block: RMS_NORM * w, gate (type_g) + up (type_u) + SWIGLU, then down (Q6_K). On RDNA4 the norm writes the
+// gate/up matmuls' q8_1 input (norm_q8) and gate + up + GLU run as one mul_mat_vec_q also when the types differ
+// (glu_mixed), as in unsloth's Qwen3.8-27B UD-Q6_K_XL
+struct test_dense_ffn_mixed : public test_case {
+    const ggml_type type_g;
+    const ggml_type type_u;
+    const int64_t n;
+
+    test_dense_ffn_mixed(ggml_type type_g, ggml_type type_u, int64_t n) : type_g(type_g), type_u(type_u), n(n) {}
+
+    std::string vars() override { return VARS_TO_STR3(type_g, type_u, n); }
+    std::string op_desc(ggml_tensor *) override { return "DENSE_FFN_MIXED"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 1024, ff = 512;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
+        ggml_set_name(w, "norm_w");
+        ggml_tensor * cur  = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, type_g, d, ff);
+        ggml_tensor * up   = ggml_new_tensor_2d(ctx, type_u, d, ff);
+        ggml_tensor * down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ff, d);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate, cur), ggml_mul_mat(ctx, up, cur));
+        ggml_tensor * out  = ggml_mul_mat(ctx, down, glu);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -14490,8 +14534,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : { 1, 2, 3, 8, 9 }) {   // 9: not fused
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_gdn_prep(n_tokens, false));
-        test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true));
-        test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false));
+        for (bool silu : { false, true }) {
+            for (bool zmm : { false, true }) {
+                test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, true, silu, zmm));
+                test_cases.emplace_back(new test_qwen4_gdn_out(n_tokens, false, silu, zmm));
+            }
+        }
         test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, true));
         test_cases.emplace_back(new test_qwen4_attn_gate(n_tokens, false));
     }
@@ -14507,6 +14555,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ffn_q8_handoff(type, n, false));
             test_cases.emplace_back(new test_ffn_q8_handoff(type, n, true));
             test_cases.emplace_back(new test_ffn_q8_handoff(type, n, true, true));
+        }
+    }
+    for (auto types : std::vector<std::pair<ggml_type, ggml_type>>{
+            { GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }, { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K }, { GGML_TYPE_Q6_K, GGML_TYPE_Q6_K } }) {
+        for (int64_t n : { 1, 2, 3, 4, 5, 9 }) {   // 5, 9: not fused
+            test_cases.emplace_back(new test_dense_ffn_mixed(types.first, types.second, n));
         }
     }
     for (int64_t t : { 1, 3, 8, 9 }) {   // 9: not fused
