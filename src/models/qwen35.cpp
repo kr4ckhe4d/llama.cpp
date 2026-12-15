@@ -701,7 +701,21 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+    // experiment: LLAMA_MTP_DRAFT_VOCAB=N drafts over token ids [0, N) only (a view of the head's first N rows, the rest
+    // -inf). The target's verify pass keeps the full head, so the output is unchanged; drafts outside [0, N) are lost.
+    static const int64_t n_draft_prefix = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB");
+        return e ? (int64_t) atoll(e) : (int64_t) 0;
+    }();
+    if (!model.d2t && n_draft_prefix > 0 && n_draft_prefix < head_w->ne[1]) {
+        ggml_tensor * head_p = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_draft_prefix, head_w->nb[1], 0);
+        cur = build_lora_mm(head_p, cur);
+        ggml_tensor * tail = ggml_fill(ctx0,
+                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_w->ne[1] - n_draft_prefix, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, tail, 0);
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     if (model.d2t) {
