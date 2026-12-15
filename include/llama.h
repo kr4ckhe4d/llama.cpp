@@ -387,6 +387,7 @@ extern "C" {
         int32_t  n_threads_batch;       // number of threads to use for batch processing
 
         enum llama_context_type      ctx_type;          // set the context type (e.g. MTP)
+        uint32_t                     n_vocab_draft;     // MTP drafts score token ids [0, n_vocab_draft) only, 0 = all [EXPERIMENTAL]
         enum llama_rope_scaling_type rope_scaling_type; // RoPE scaling type, from `enum llama_rope_scaling_type`
         enum llama_pooling_type      pooling_type;      // whether to pool (sum) embedding results by sequence id
         enum llama_attention_type    attention_type;    // attention type to use for embeddings
