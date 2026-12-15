@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Inkling 2, one token: the per-head norms between the attention projections and flash attention as one kernel,
 // a warp per head row,

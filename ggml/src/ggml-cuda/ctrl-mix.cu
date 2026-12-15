@@ -1,4 +1,5 @@
 #include "ctrl-mix.cuh"
+#include "common-reduce.cuh"
 
 template <typename T> static __device__ __forceinline__ float ctrl_mix_load(const T * x, int64_t i);
 template <> __device__ __forceinline__ float ctrl_mix_load<float>(const float * x, int64_t i) { return x[i]; }

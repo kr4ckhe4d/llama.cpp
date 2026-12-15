@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Inkling 2, one token: the attention output projection (a BF16 MUL_MAT on one F32 vector) followed by the one-token
 // conv step on its result (the step's new column and its residual), optionally with the layer residual ADD after the

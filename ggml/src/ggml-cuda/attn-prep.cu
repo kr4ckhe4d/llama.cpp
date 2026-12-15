@@ -1,4 +1,5 @@
 #include "attn-prep.cuh"
+#include "common-reduce.cuh"
 #include "ctrl-mix.cuh"
 
 namespace {

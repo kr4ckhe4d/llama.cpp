@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Inkling 2 loop controllers, one token, 1-4 of them in a row in the graph:
 //   CONCAT(a, b) -> MUL_MAT(W_down, .) -> the gated mix of ggml_cuda_match_ctrl_mix

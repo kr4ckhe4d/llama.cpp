@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // The SITU activation of Inkling 2's experts as one element-wise kernel:
 //   SCALE(g) -> TANH -> SCALE, SIGMOID(g), MUL, SCALE(u) -> TANH -> SCALE, MUL
