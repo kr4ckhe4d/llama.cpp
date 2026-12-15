@@ -220,6 +220,48 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// mul_mat + a same-shape residual ADD at 2-4 columns (MTP verify) in one mul_mat_vec_q (RDNA4, add_multi in
+// GGML_CUDA_RDNA4_OFF). Only where ggml_cuda_mul_mat itself would take mul_mat_vec_q: the launch geometry and K loop
+// are the same, and the bias epilogue adds each column's residual to the reduced dot product, the same F32 add the
+// ADD makes, so the output is unchanged.
+static bool ggml_cuda_should_fuse_mul_mat_vec_q_add_multi(const ggml_tensor * mm, const ggml_tensor * add, const ggml_tensor * bias) {
+    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    if (!ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_ADD_MULTI, cc) || mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (mm->ne[1] < 2 || mm->ne[1] > 4 || mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_matrix(src0) ||
+            src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_get_src_scale(mm, 0) || ggml_cuda_op_mul_mat_use_fwht(mm)) {
+        return false;
+    }
+    // the kernel reads the residual with dst's column stride
+    if (!ggml_is_contiguous(add) || !ggml_is_contiguous(bias) || !ggml_are_same_shape(add, bias) || !ggml_are_same_shape(add, mm)) {
+        return false;
+    }
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                                   src0->view_src;
+    if (bad_padding_clear) {
+        return false;
+    }
+    // the order of ggml_cuda_mul_mat: few-row MMQ, MMVF, MMF, then MMVQ
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) ||
+            ggml_cuda_should_use_mmvf(src0, src1->type, mm->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false, 1) ||
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false)) {
+        return false;
+    }
+    return ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+}
+
 // gate + up + GLU at 1-4 columns where gate and up have different weight types (RDNA4, glu_mixed in
 // GGML_CUDA_RDNA4_OFF): one mul_mat_vec_q runs both K loops (ggml_cuda_mmvq_mixed_gate_supported). Dense 2D weights
 // only; at 2-4 columns also needs glu_multi, the fused path those widths take.
@@ -4116,6 +4158,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+            fused_mul_mat_vec = true;
+            fused_node_count  = 2;
+            break;
+        }
+
+        if (bias_op == GGML_OP_ADD && ggml_cuda_should_fuse_mul_mat_vec_q_add_multi(mm_node, bias_node, bias_tensor)) {
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, nullptr, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;
