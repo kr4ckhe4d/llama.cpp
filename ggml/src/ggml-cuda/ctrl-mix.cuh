@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // The fused kernels below run at the first node of their pattern but write the output of the last one, which the
 // allocator may have placed in the memory of an input that dies inside the pattern. They fuse only when every output

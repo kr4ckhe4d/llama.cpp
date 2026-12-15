@@ -1,4 +1,6 @@
 #include "ctrl-batch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "ctrl-mix.cuh"
 #include "convert.cuh"
 

@@ -1,4 +1,6 @@
 #include "wo-conv.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 
 namespace {

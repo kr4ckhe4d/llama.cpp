@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #define DEPTH_MIX_MAX_STATES  8
 #define DEPTH_MIX_MAX_QUERIES 4

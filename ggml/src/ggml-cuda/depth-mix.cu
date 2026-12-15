@@ -1,4 +1,5 @@
 #include "depth-mix.cuh"
+#include "common-reduce.cuh"
 #include "ctrl-mix.cuh"
 
 // out[:, q] = sum_j softmax_j(scale*<s_j, query_q>) s_j over the states s_j: the n_blocks stored (already
