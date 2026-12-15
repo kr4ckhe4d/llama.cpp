@@ -1924,14 +1924,31 @@ ggml_tensor * llm_graph_context::build_mtp_head(
           ggml_tensor * cur) const {
     const int64_t n_head_vocab = head_w->ne[1];
     const int64_t n_draft      = cparams.n_vocab_draft;
-    if (n_draft <= 0 || n_draft >= n_head_vocab) {
+    bool has_lora = false;
+    for (const auto & lora : *loras) {
+        has_lora = has_lora || lora.first->get_weight(head_w) != nullptr;
+    }
+    if (n_draft <= 0 || n_draft >= n_head_vocab || has_lora) {
         return build_lora_mm(head_w, cur);
+    }
+    // what build_lora_mm does, with the per-weight lookups (Hadamard rotation, scales, precision) made on the whole
+    // head: they are keyed by the weight tensor, and a view is another tensor. The rotation acts on the input axis and
+    // a per-row scale is sliced like the rows, so the first n_draft logits are exactly the full head's.
+    ggml_tensor * cur_mm = build_hadamard_input(head_w, cur);
+    ggml_tensor * w_s    = get_weight_scale(head_w);
+    if (w_s != nullptr && ggml_nelements(w_s) != 1) {
+        GGML_ASSERT(ggml_nelements(w_s) == n_head_vocab && ggml_is_contiguous(w_s));
+        w_s = ggml_view_1d(ctx0, w_s, n_draft, 0);
     }
     // rows of a quantized matrix are whole blocks, so the first n_draft rows are a plain view
     ggml_tensor * head_p = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_draft, head_w->nb[1], 0);
-    cur = build_lora_mm(head_p, cur);
-    ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_head_vocab - n_draft, cur->ne[1]), -INFINITY);
-    return ggml_concat(ctx0, cur, rest, 0);
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, head_p, cur_mm, w_s, get_input_scale(head_w));
+    if (head_w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    }
+    prec_policy.apply(res, head_w);
+    ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_head_vocab - n_draft, res->ne[1]), -INFINITY);
+    return ggml_concat(ctx0, res, rest, 0);
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm(
