@@ -1919,6 +1919,21 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+ggml_tensor * llm_graph_context::build_mtp_head(
+          ggml_tensor * head_w,
+          ggml_tensor * cur) const {
+    const int64_t n_head_vocab = head_w->ne[1];
+    const int64_t n_draft      = cparams.n_vocab_draft;
+    if (n_draft <= 0 || n_draft >= n_head_vocab) {
+        return build_lora_mm(head_w, cur);
+    }
+    // rows of a quantized matrix are whole blocks, so the first n_draft rows are a plain view
+    ggml_tensor * head_p = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_draft, head_w->nb[1], 0);
+    cur = build_lora_mm(head_p, cur);
+    ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_head_vocab - n_draft, cur->ne[1]), -INFINITY);
+    return ggml_concat(ctx0, cur, rest, 0);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {

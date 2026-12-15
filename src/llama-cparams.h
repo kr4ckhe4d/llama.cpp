@@ -67,6 +67,7 @@ struct llama_cparams {
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 
     enum llama_context_type ctx_type;
+    uint32_t n_vocab_draft; // MTP drafts: score token ids [0, n_vocab_draft) only, 0 = all
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;
 

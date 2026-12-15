@@ -765,7 +765,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+    // the draft vocabulary only (--spec-draft-vocab), see build_mtp_head; d2t files trim the head themselves
+    cur = model.d2t ? build_lora_mm(head_w, cur) : build_mtp_head(head_w, cur);
     cb(cur, "result_output", -1);
 
     if (model.d2t) {
