@@ -167,8 +167,14 @@ enum ggml_cuda_rdna4_opt {
     GGML_CUDA_RDNA4_OPT_GDN_CONV,       // gdn_conv: the GDN convolution step with the norms
     GGML_CUDA_RDNA4_OPT_GDN_OUT,        // gdn_out: the GDN gated norm with ssm_out's q8_1 input
     GGML_CUDA_RDNA4_OPT_ATTN_GATE,      // attn_gate: the attention output gate with attn_output's q8_1 input
-    GGML_CUDA_RDNA4_OPT_GLU_MIXED,      // glu_mixed: gate+up+GLU in one mul_mat_vec_q when gate and up differ in type
-    GGML_CUDA_RDNA4_OPT_NORM_Q8,        // norm_q8: rms_norm*w writes the next matmul's q8_1 input
+    GGML_CUDA_RDNA4_OPT_GLU_MIXED,        // glu_mixed: gate+up+GLU in one mul_mat_vec_q when gate and up differ in type
+    GGML_CUDA_RDNA4_OPT_NORM_Q8,          // norm_q8: rms_norm*w writes the next matmul's q8_1 input
+    GGML_CUDA_RDNA4_OPT_HIP_GRAPH_VERIFY, // hip_graph_verify: HIP graph capture for 2-8 token MTP / draft verify batches
+    GGML_CUDA_RDNA4_OPT_ADD_MULTI,        // add_multi: mul_mat + same-shape residual add in mmvq at 2-8 columns
+    GGML_CUDA_RDNA4_OPT_MMVQ_MULTI,       // mmvq_multi: weight-reuse K loop & RDNA4 tuning for 2-4 column mmvq
+    GGML_CUDA_RDNA4_OPT_ATTN_FWHT_Q8,     // attn_fwht_q8: fused Hadamard rotation + RoPE + q8_0 KV set_rows
+    GGML_CUDA_RDNA4_OPT_GDN_ROLLBACK,     // gdn_rollback: fused GDN MTP rollback state gather + zero fill
+    GGML_CUDA_RDNA4_OPT_NORM_GEOM,        // norm_geom: RDNA4 rms_norm workgroup geometry for n4 in 1025..1536
     GGML_CUDA_RDNA4_OPT_COUNT,
 };
 

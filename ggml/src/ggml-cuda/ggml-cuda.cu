@@ -203,7 +203,8 @@ uint32_t ggml_cuda_rdna4_off_mask() {
         static const char * names[GGML_CUDA_RDNA4_OPT_COUNT] = {
             "small_k", "fa_sparse", "q8_1_cache", "glu_multi", "q8_out", "hc_mix", "hc_post_mix", "hc_pre_q8",
             "hc_mix_narrow", "kpool", "shexp_gate", "moe9", "gdn_prep", "gdn_conv", "gdn_out", "attn_gate",
-            "glu_mixed", "norm_q8",
+            "glu_mixed", "norm_q8", "hip_graph_verify", "add_multi", "mmvq_multi", "attn_fwht_q8", "gdn_rollback",
+            "norm_geom",
         };
         static_assert(GGML_CUDA_RDNA4_OPT_COUNT <= 32, "mask is 32 bits");
         uint32_t m = 0;
@@ -2506,9 +2507,27 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+static constexpr int64_t GGML_CUDA_HIP_GRAPH_VERIFY_MAX_Q = 8;
+
+static bool ggml_cuda_hip_graph_verify_enabled(int device) {
+    return ggml_cuda_rdna4_opt_on(GGML_CUDA_RDNA4_OPT_HIP_GRAPH_VERIFY, ggml_cuda_info().devices[device].cc);
+}
+
+static int64_t ggml_cuda_graph_max_fa_queries(const ggml_cgraph * cgraph) {
+    int64_t max_q = 1;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] > max_q) {
+            max_q = node->src[0]->ne[1];
+        }
+    }
+    return max_q;
+}
+
+static bool ggml_cuda_graph_check_compability(const ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -2521,8 +2540,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 #ifdef GGML_USE_HIP
         // hipGraphExecUpdate can crash inside the runtime (a null write) while updating the graph of a long prompt:
         // seen with ROCm 7.2.4 on gfx1201, deterministic for a given prompt, never on one-token graphs. Prompt
-        // batches gain little from graphs, so only one-token batches are captured.
-        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] > 1) {
+        // batches gain little from graphs, while small MTP / draft verify batches (2-8 tokens) run repeatedly and
+        // re-instantiate instead of calling hipGraphExecUpdate when their KV split changes.
+        const int64_t max_fa_q = ggml_cuda_hip_graph_verify_enabled(cuda_ctx->device) ? GGML_CUDA_HIP_GRAPH_VERIFY_MAX_Q : 1;
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] > max_fa_q) {
             use_cuda_graph = false;
             if (ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs for a multi-token batch on HIP\n", __func__);
@@ -2532,7 +2553,6 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -2551,14 +2571,26 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+static const void * ggml_cuda_graph_get_key(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph) {
+#ifdef GGML_USE_HIP
+    if (cgraph->n_nodes > 0 && ggml_cuda_hip_graph_verify_enabled(cuda_ctx->device)) {
+        const int64_t max_q = ggml_cuda_graph_max_fa_queries(cgraph);
+        if (max_q >= 2 && max_q <= GGML_CUDA_HIP_GRAPH_VERIFY_MAX_Q) {
+            static_assert(alignof(ggml_tensor) >= 8, "low 3 alignment bits of ggml_tensor * encode 2..8 verify tokens");
+            GGML_ASSERT(((uintptr_t) cgraph->nodes[0] & 7) == 0);
+            return (const void *) ((uintptr_t) cgraph->nodes[0] | (uintptr_t) (max_q - 1));
+        }
+    }
+#else
+    GGML_UNUSED(cuda_ctx);
+#endif
     return cgraph->nodes[0];
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
@@ -2692,7 +2724,16 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+#ifdef GGML_USE_HIP
+        if (graph->avoid_exec_update) {
+            CUDA_CHECK(cudaGraphExecDestroy(graph->instances[idx]));
+            graph->instances[idx].handle = nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        } else
+#endif
+        {
+            ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        }
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
@@ -2983,15 +3024,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
+#ifdef GGML_USE_HIP
+        graph->avoid_exec_update = ((uintptr_t) graph_key & 7) != 0;
+#endif
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cuda_ctx, cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
@@ -3088,7 +3132,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
 #ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const void * graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
