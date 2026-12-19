@@ -1925,7 +1925,7 @@ static void mul_mat_vec_q_mixed_gate_launch(
         const uint3 one = init_fastdiv_values(1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dims.first, dims.second, 0, stream);
         ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, false, false, GGML_TYPE_COUNT, type_g>, launch_params,
-            vx, vy, (const int32_t *) nullptr, fusion, (void *) dst, GGML_TYPE_F32, (uint32_t) ncols_x, make_uint3(0, 0, 0), (uint32_t) stride_row_x,
+            vx, vy, (const int32_t *) nullptr, fusion, (void *) dst, GGML_TYPE_F32, (uint32_t) ncols_x, (uint32_t) nrows_x, make_uint3(0, 0, 0), (uint32_t) stride_row_x,
             (uint32_t) stride_col_y, (uint32_t) stride_col_dst, one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u);
     }
 }
@@ -2461,7 +2461,7 @@ static void qwen4_moe9_gate_up(int T, const void * up_w, const ggml_cuda_mm_fusi
         const auto d = calc_launch_params<t>(1, n_ff, nsh, 1, warp_size, MMVQ_PARAMETERS_RDNA4, false, false);
         ggml_cuda_kernel_launch(mul_mat_vec_q<t, 1, true, false, false, type_sh>,
             ggml_cuda_kernel_launch_params(d.first, d.second, 0, stream),
-            up_w, xq, ids, f1, (void *) h, GGML_TYPE_F32, (uint32_t) n_embd, one_fd, (uint32_t) s01u, (uint32_t) s11x,
+            up_w, xq, ids, f1, (void *) h, GGML_TYPE_F32, (uint32_t) n_embd, (uint32_t) n_ff, one_fd, (uint32_t) s01u, (uint32_t) s11x,
             (uint32_t) (n_ff*nsh), one_fd, (uint32_t) s02u, (uint32_t) s11x, (uint32_t) n_ff, one_fd, 0u, 0u, 0u, ids_stride);
         return;
     }
@@ -2500,7 +2500,7 @@ static void qwen4_moe9_down(int T, const void * down_w, const ggml_cuda_mm_fusio
         const auto d = calc_launch_params<t>(1, n_embd, nsh, 1, warp_size, MMVQ_PARAMETERS_RDNA4, sk, false);
         ggml_cuda_kernel_launch(mul_mat_vec_q<t, 1, false, sk, false, GGML_TYPE_Q8_0>,
             ggml_cuda_kernel_launch_params(d.first, d.second, 0, stream),
-            down_w, (const void *) hq, ids, f2, (void *) o, GGML_TYPE_F32, (uint32_t) n_ff, init_fastdiv_values(n_used), (uint32_t) s01d, s11*n_used,
+            down_w, (const void *) hq, ids, f2, (void *) o, GGML_TYPE_F32, (uint32_t) n_ff, (uint32_t) n_embd, init_fastdiv_values(n_used), (uint32_t) s01d, s11*n_used,
             (uint32_t) (n_embd*nsh), one_fd, (uint32_t) s02d, s11, (uint32_t) n_embd, one_fd, 0u, 0u, 0u, ids_stride);
         return;
     }
