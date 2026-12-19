@@ -2192,6 +2192,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_rel_bias_op(24, 1025, 300, 5));
     test_cases.emplace_back(new test_rel_bias_op(24, 1025, 4096, 64));
     test_cases.emplace_back(new test_rel_bias_op(5, 101, 300, 3, 2));
+    // Qwen4 QSA attention: 2 KV heads, 8 query heads each, head size 256, 2,051 kept positions (sparse path from 8K)
+    for (int64_t kv : { 8192, 16384, 40960 }) {
+        for (int64_t nb : { 1, 2, 3, 4, 6 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
+    // prefill ubatches over a long cache (the 8-query sparse tile, union of the group's positions)
+    for (int64_t kv : { 40960, 65536 }) {
+        for (int64_t nb : { 77, 512, 1024 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
